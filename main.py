@@ -1,9 +1,14 @@
+
+import aiofiles
+from aiofiles import os as aios
 import asyncio
 import base64
 import json
+import os
 import re
 import secrets
 import string
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -20,6 +25,7 @@ from . import bili_fetch as bf
 from . import data_paths, deck_code, deck_image, diy_card, manual_deck, web_api
 from . import dynamic_fetch as df
 from . import dynamic_render as dr
+from . import card_adversarial_search as cas
 from .media_cache import ImageCache
 
 COOLDOWN = 3.0
@@ -27,6 +33,16 @@ PENDING_IMPORT_TTL = 60
 SEARCH_PAGE_SIZE = 15
 SEARCH_PAGE_TTL = 300
 _last = {}
+# 卡图对抗检索器单例（全库特征常驻内存）
+_art_searcher = {}
+# 识图用的图片暂存：key 为 (session_id, sender_id)，value 为 (本地路径, 时间戳)
+# 用户常把图和文字分成两条发，工具调用时本条消息里没有图，就回这里找最近一张
+_art_recent_images: dict[str, tuple[str, float]] = {}
+ART_RECENT_TTL = 180.0
+# 「kards art / #art」先发命令后补图的等待状态：
+# key 同 _art_recent_images，value 为到期时间戳。等待期内该用户发图即自动识别
+_art_awaiting_image: dict[str, float] = {}
+ART_AWAIT_TTL = 60.0
 # Persist the "command then image" state so a plugin reload cannot silently
 # swallow the card images the user sends afterwards.
 PENDING_IMPORT_FILE = data_paths.PENDING_IMPORT_FILE
@@ -167,16 +183,30 @@ def _save_pending_imports() -> None:
 
 
 def _arm_pending(session_key: str, card_id: str, sender: str) -> None:
-    """Arm one session for card-image recognition for PENDING_IMPORT_TTL seconds."""
+    """Arm session for card-image recognition for PENDING_IMPORT_TTL seconds.
+    
+    记录原始卡牌 ID，后续每张图片会生成新的随机两位不重复 base62 短码。
+    """
     key = str(session_key or "").strip() or str(sender or "").strip()
     if not key:
         return
     _pending_import[key] = (
-        str(card_id or ""),
+        card_id,  # 原始卡牌 ID
         time.time() + PENDING_IMPORT_TTL,
         str(sender or ""),
     )
     _save_pending_imports()
+
+
+def _get_pending_card_id(pending_id: str, pending_expiry: float, allowed_sender: str, sender: str) -> tuple[str, str]:
+    """获取临时的卡牌ID，如果是pending状态，返回生成的新短码和原始卡牌ID"""
+    if time.time() > pending_expiry:
+        return None, None
+    if allowed_sender and allowed_sender != sender:
+        return None, None
+    # 生成新的随机短码
+    new_temp_id = _new_temp_card_id()
+    return new_temp_id, pending_id
 
 
 # sender_id -> {"temp_id": str, "cards": [entry, ...], "created_at": float}
@@ -218,9 +248,10 @@ def _save_temp_drafts() -> None:
 def _new_temp_card_id() -> str:
     """Return an unused two-character base62 short code."""
     alphabet = string.ascii_letters + string.digits
+    reserved = manual_deck.existing_card_ids()
     while True:
         code = "".join(secrets.choice(alphabet) for _ in range(2))
-        if code not in deck_code.CARDS:
+        if code not in reserved:
             return code
 
 
@@ -272,6 +303,50 @@ def _load_admin_reviews() -> dict[str, dict]:
 
 
 _admin_reviews: dict[str, dict] = _load_admin_reviews()
+
+
+def _load_bug_reports() -> dict[str, dict]:
+    """Load persisted bug reports keyed by report id."""
+    try:
+        data = json.loads(data_paths.BUG_REPORTS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(key): value for key, value in data.items() if isinstance(value, dict)}
+
+
+_bug_reports: dict[str, dict] = _load_bug_reports()
+_bug_seq_lock = threading.Lock()
+
+
+def _save_bug_reports() -> None:
+    try:
+        data_paths.BUG_REPORTS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        temp = data_paths.BUG_REPORTS_FILE.with_suffix(".tmp")
+        temp.write_text(
+            json.dumps(_bug_reports, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        temp.replace(data_paths.BUG_REPORTS_FILE)
+    except (OSError, TypeError, ValueError) as exc:
+        logger.warning("Failed to save bug reports: %s", exc)
+
+
+def _next_bug_id() -> str:
+    """Generate the next FB-xxxx id based on existing report ids."""
+    used = []
+    for key in _bug_reports:
+        m = re.match(r"^FB-(\d+)$", key.strip().upper())
+        if m:
+            used.append(int(m.group(1)))
+    return f"FB-{(max(used) + 1) if used else 1:04d}"
+
+
+def _fmt_bug_time(ts: float) -> str:
+    try:
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
+    except Exception:
+        return str(ts or "")
 
 
 def _save_admin_reviews() -> None:
@@ -400,9 +475,10 @@ DECK_ALIASES = {
     "卡组代码",
     "卡组码",
 }
-MANUAL_SEARCH_ALIASES = {"s", "search", "find", "搜索", "查卡"}
+MANUAL_SEARCH_ALIASES = {"s", "ks", "search", "find", "搜索", "查卡"}
 MANUAL_ALIAS_ALIASES = {"alias", "aliases", "别名"}
 MANUAL_IMPORT_ALIASES = {"import", "cardupdate", "导入卡牌", "更新卡牌"}
+MANUAL_UPDATE_ALIASES = {"update", "更新"}
 MANUAL_SETID_ALIASES = {"setid", "id", "permanentid", "永久id", "设置id", "设id"}
 MANUAL_FIX_ALIASES = {"fix", "correct", "修正", "修改", "改卡", "纠错"}
 MANUAL_DECK_ADD_ALIASES = {"add", "加卡", "加入卡组", "卡组加"}
@@ -418,49 +494,28 @@ MANUAL_CANCEL_ALIASES = {"cancel", "取消导入"}
 MANUAL_REVIEW_ALIASES = {"review", "reviews", "审核", "待审", "审核列表"}
 MANUAL_APPROVE_ALIASES = {"approve", "批准", "通过", "审核通过"}
 MANUAL_REJECT_ALIASES = {"reject", "驳回", "审核驳回"}
+MANUAL_BUG_ALIASES = {"bug", "反馈", "bug反馈", "问题反馈"}
+MANUAL_ART_SEARCH_ALIASES = {"art", "识图", "认卡", "卡图识别", "猜卡"}
+KB_ALIASES = {"kbadd", "知识库", "添加知识库", "加知识库"}
+
+KB_ALIASES = {"kbadd", "知识库", "添加知识库", "加知识库"}
+
+# 撤销反馈的时限（秒），默认 30 分钟
+BUG_UNDO_WINDOW = 30 * 60
 # Field definitions live in manual_deck so the chat command and web page share
 # the same validation.
 FIX_FIELDS = manual_deck.FIX_FIELDS
 fix_field_key = manual_deck.fix_field_key
 
 HELP_TEXT = (
-    "KARDS B站助手\n"
-    "kards news / kards dyn / kards 动态  查看 KARDS 官方最新动态\n"
-    "kards news n                         只看倒数第 n 条动态（1-20）\n"
-    "kards news list                      列出动态标题和序号\n"
-    "kards now 关键词                     搜索 KARDS 相关视频\n"
-    "kards deck 卡组码                    解析卡组码并生成卡图 + 信息图\n"
-    "  也可用：kards 卡组代码 / kards code / kardsdeck 卡组码\n"
-    "kards s 关键词                       搜索本地卡表（含别名/描述/标签/属性）\n"
-    "kards alias 卡名 ～ 别名            给卡牌加别名\n"
-    "kards alias list                     查看别名库\n"
-    "kards alias del 别名                 删除别名\n"
-    "【管理员权限】import / confirm / cancel / fix / setid 仅管理员可直接执行；\n"
-    "  其他用户提交后进入审核队列，由管理员批准或驳回\n"
-    "kards import                         生成两位临时短码，发卡图后先出草稿\n"
-    "kards import 卡牌ID/JSON/文件名      按指定 ID 导入，或发完整卡图自动识别\n"
-    "kards confirm / 回复“同意”           把草稿同步到正式卡表（确认后才写入）\n"
-    "kards cancel                         放弃待确认的卡牌草稿\n"
-    "kards fix <字段> <新值>              修改刚导入卡牌的识别错误\n"
-    "kards fix <卡牌> <字段> <新值>       修改指定卡牌的字段\n"
-    "kards setid 临时ID/卡名 永久ID       设置新卡永久 ID（2 位字母/数字）\n"
-    "kards review                         管理员查看待审核请求\n"
-    "kards approve <审核编号>             管理员批准请求（也可 kards reject 驳回）\n"
-    "kards add 卡名 [x2]                  手动卡组加卡（衍生牌不可加入）\n"
-    "kards del 卡名 [x2]                  手动卡组删卡\n"
-    "kards list / kards show              查看手动卡组文字 / 图片\n"
-    "kards clear                          清空手动卡组\n"
-    "kards setmain 国家 / setally 国家    设置手动卡组主国 / 盟国\n"
-    "kards diy                           新建一张卡并进入 DIY 模式（每次修改自动保存）\n"
-    "kards diy new                        强制新建一张卡（不用上次的）\n"
-    "kards diy last                       继续编辑最近保存的 DIY 卡\n"
-    "kards diy 字段=值 ...                新建一张卡，保存并渲染，随后进入模式\n"
-    "kards diy save 字段=值 ...           保存并渲染 DIY 卡\n"
-    "kards diy show <ID>                  渲染并继续编辑已保存的 DIY 卡\n"
-    "kards diy load <卡名/ID>             读取本地卡表 JSON 与卡图，作为新 DIY 卡继续编辑\n"
-    "kards diy exit                       退出 DIY 模式；模式内也可单独发「退出」「exit」「结束」\n"
-    "kards 刷新动态                       跳过缓存，重新拉取官方动态\n"
-    "卡牌筛选与字段编辑也可在插件页面「手动卡组」操作"
+    "KARDS 助手\n"
+    "动态 kards news｜视频 kards now 词\n"
+    "卡组码 kards deck 码\n"
+    "搜卡 kards s 词｜认图 发图+识图\n"
+    "别名 kards alias 卡名～别名\n"
+    "卡组 add/del/list/show/clear\n"
+    "DIY kards diy｜反馈 kards bug 描述\n"
+    "详情见插件页「手动卡组」"
 )
 
 DIY_HELP_TEXT = (
@@ -475,12 +530,15 @@ DIY_HELP_TEXT = (
     "kards diy show <ID>                    渲染并继续编辑这张已保存的卡\n"
     "kards diy load <卡名/ID>               读取本地卡表 JSON 与卡图，存为新 DIY 卡并进入模式\n"
     "kards diy save 字段=值 ...             保存并渲染\n"
+    "kards update                           把当前 DIY 卡收录卡表（同 import）；模式外用法同 import\n"
     "kards diy 字段=值 ...                  新建一张卡，保存并渲染后进入模式\n"
     "可带卡图：同一条消息附图，或先发命令再发图\n"
-    "字段：名/卡名、英文名、阵营、类型、稀有度、费、攻、防、描述、关键词、id\n"
+    "字段：名/卡名、英文名、阵营、类型、稀有度、费、行动费用、攻、防、描述、关键词、id\n"
+    "排版：字号=11-30、行距=0.8-2.0（按卡保存，只影响这张卡正文）\n"
+    "版本：基础/忠诚/战区/突破/军团/世纪大战/战友/冬季战争/秘密行动/血与铁/海战/国土阵线/澳新风暴/同人创作/战火号召（或英文名）\n"
     "插画：插画=x，y~z（左移 x、上移 y、缩放 z，负数反向）\n"
     "  也可只写 插画=x，y 或 插画=~z；独立字段：插画x/左移、插画y/上移、缩放/放缩\n"
-    "例：kards diy 名=闪电部队 阵营=德国 类型=坦克 稀有度=精英 费=3 攻=4 防=2 描述=闪击，部署时抽一张牌\n"
+    "例：kards diy 名=闪电部队 阵营=德国 类型=坦克 稀有度=精英 费=3 攻=4 防=2 描述=闪击，部署时抽一张牌 版本=海战\n"
     "也可用 JSON：kards diy {\"name\":\"测试卡\",\"faction\":\"USA\",\"cost\":2}\n"
     "完整编辑请在插件页面打开「diy_editor」"
 )
@@ -492,10 +550,20 @@ DIY_FIELD_ALIASES = {
     "card_type": "card_type", "type": "card_type", "类型": "card_type", "卡类": "card_type",
     "rarity": "rarity", "稀有度": "rarity",
     "cost": "cost", "费": "cost", "费用": "cost",
+    "operation_cost": "operation_cost", "operationcost": "operation_cost",
+    "行动费用": "operation_cost", "行动花费": "operation_cost", "行动": "operation_cost",
+    "op": "operation_cost", "operation": "operation_cost",
     "attack": "attack", "攻": "attack", "攻击": "attack",
     "defense": "defense", "防": "defense", "防御": "defense",
     "description": "description", "描述": "description", "效果": "description", "文本": "description",
     "keywords": "keywords", "关键词": "keywords", "词条": "keywords",
+    "bold_text": "bold_text", "加粗": "bold_text", "正文加粗": "bold_text", "描粗": "bold_text",
+    "fontsize": "fontsize", "字号": "fontsize", "正文字号": "fontsize",
+    "body_fontsize": "fontsize",
+    "line_spacing": "line_spacing", "行距": "line_spacing",
+    "正文行距": "line_spacing", "linespace": "line_spacing",
+    "lineheight": "line_spacing", "spacing": "line_spacing",
+    "set": "set", "版本": "set", "套装": "set", "扩展": "set", "系列": "set",
     "id": "id", "编号": "id",
     # Art placement: positive x = left, positive y = up; negatives reverse.
     "art_x": "art_x", "插画x": "art_x", "x": "art_x", "左移": "art_x",
@@ -607,12 +675,17 @@ def _diy_parse_fields(text):
             value = _diy_enum_value(value, deck_code.TYPE_CN, _TYPE_VALUE_ALIASES)
         elif key == "rarity":
             value = _diy_enum_value(value, deck_code.RARITY_CN)
-        elif key in ("cost", "attack", "defense"):
+        elif key in ("cost", "attack", "defense", "operation_cost"):
             try:
                 value = int(value)
             except ValueError:
                 pass
-        elif key in ("art_x", "art_y", "art_scale"):
+        elif key == "fontsize":
+            try:
+                value = int(value)
+            except ValueError:
+                pass
+        elif key in ("art_x", "art_y", "art_scale", "line_spacing"):
             try:
                 value = float(value)
             except ValueError:
@@ -660,6 +733,28 @@ def _int_option(config, key, default, minimum=1):
         return default
 
 
+_art_name_cache = {}
+
+
+def _art_name_to_id(webp_name: str) -> str:
+    """把缓存文件名（如 1005th_rifles.webp）映射回卡表导入 ID。"""
+    if not webp_name:
+        return ""
+    if webp_name in _art_name_cache:
+        return _art_name_cache[webp_name]
+    stem = re.sub(r"\.(webp|png|jpe?g)$", "", webp_name, flags=re.IGNORECASE)
+    key = stem.lower()
+    result = ""
+    for cid, info in deck_code.CARDS.items():
+        if not isinstance(info, list) or not info:
+            continue
+        if str(info[0]).lower() == key:
+            result = cid
+            break
+    _art_name_cache[webp_name] = result
+    return result
+
+
 def _chain_with_pics(text, paths):
     """把一段文字和若干本地图片拼成一条消息链。"""
     chain = []
@@ -700,6 +795,40 @@ def _dynamic_text(index, item):
     return head, "\n".join(paras)
 
 
+def _clean_plain(text) -> str:
+    value = str(text or "")
+    for char in "()[]{}<>【】（）":
+        value = value.replace(char, "")
+    return value.strip()
+
+
+def _card_plain(import_id: str, info, catalog=None) -> str:
+    info = info or []
+    def at(index, default=""):
+        return info[index] if len(info) > index and info[index] is not None else default
+    faction = deck_code.FACTION_CN.get(at(3), at(3)) or at(3)
+    rarity = deck_code.RARITY_CN.get(at(5), at(5)) or at(5)
+    card_type = str(at(4, "")).lower()
+    is_order = card_type in {"order", "orders", "countermeasure", "countermeasures", "指令", "反制指令"}
+    lines = [
+        f"效果 {at(10, '')}",
+        f"费用 {at(6, '')}",
+        f"国家 {faction}",
+    ]
+    if not is_order:
+        lines.extend([
+            f"攻击力 {at(8, '')}",
+            f"防御力 {at(9, '')}",
+            f"行动花费 {at(7, '')}",
+        ])
+    lines.extend([
+        f"中文名 {at(1)}",
+        f"ID {import_id}",
+        f"稀有度 {rarity}",
+    ])
+    return _clean_plain("\n".join(str(line) for line in lines))
+
+
 @register(
     "bilikards",
     "Fma",
@@ -711,6 +840,9 @@ class BiliKards(Star):
         super().__init__(context, config)
         self.config = config or {}
         self.sess = None
+        self._browser_service = None
+        # 获取知识库管理器
+        self.kb_mgr = getattr(context, 'kb_manager', None)
         self.dyn = df.DynamicClient(
             uid=self.config.get("kards_uid") or DEFAULT_UID,
             cache_ttl=_int_option(
@@ -718,7 +850,9 @@ class BiliKards(Star):
             ),
             proxy=self.config.get("bili_proxy") or None,
             cookie=self.config.get("bili_cookie") or None,
+            browser_plugin="bilikards",
         )
+        self.dyn.browser_service = self._get_browser_service
         self.images = ImageCache(
             max_images=_int_option(
                 self.config, "max_pics_per_item", DEFAULT_MAX_PICS, minimum=0
@@ -728,6 +862,33 @@ class BiliKards(Star):
             web_api.register(self.context, self.config)
         except Exception as exc:
             self.logger.warning("Manual deck Web API registration failed: %s", exc)
+
+        # 每 4 小时清扫一次图片缓存，避免长期无人出图时过期文件堆积。
+        self._cache_sweeper = asyncio.create_task(
+            deck_image.sweep_caches_forever(logger=self.logger)
+        )
+
+    def _get_browser_service(self):
+        """Lazily locate the PlaywrightTool shared browser service (Star lookup)."""
+        if self._browser_service is not None:
+            return self._browser_service
+        meta = None
+        for name in ("PlaywrightTool", "astrbot_plugin_playwright_tools"):
+            try:
+                meta = self.context.get_registered_star(name)
+            except Exception:
+                meta = None
+            if meta is not None:
+                break
+        if meta is None or getattr(meta, "star_cls", None) is None:
+            self.logger.warning("PlaywrightTool star not found, browser fetch disabled")
+            return None
+        service = getattr(meta.star_cls, "service", None)
+        if service is None:
+            self.logger.warning("PlaywrightTool service missing, browser fetch disabled")
+            return None
+        self._browser_service = service
+        return service
 
     def _send_pics(self):
         value = self.config.get("send_pics", True) if self.config else True
@@ -754,11 +915,11 @@ class BiliKards(Star):
         """Render a compact one-line label for a card id."""
         info = deck_code.CARDS.get(import_id)
         if not info:
-            return import_id
+            return _clean_plain(import_id)
         name = info[1] or info[2] or import_id
-        cost = f"{info[6]}K" if info[6] is not None else "?K"
+        cost = f"{info[6]}指挥点" if info[6] is not None else "费用未知"
         faction = deck_code.FACTION_CN.get(info[3], info[3])
-        return f"{name}（{cost} · {faction}）"
+        return _clean_plain(f"{name} · {cost} · {faction}")
 
     def _parse_card_arg(self, text):
         """Parse ``卡名`` or ``卡名 x2`` into a name and copy count."""
@@ -774,7 +935,7 @@ class BiliKards(Star):
     async def _manual_add(self, event: AstrMessageEvent, kw):
         name, count = self._parse_card_arg(kw)
         if not name:
-            yield event.plain_result("用法：kards add 卡名 [x2]")
+            yield event.plain_result("用法：kards 加 卡名 [x2]")
             return
         matches = manual_deck.find_cards(name)
         if not matches:
@@ -809,7 +970,7 @@ class BiliKards(Star):
     async def _manual_remove(self, event: AstrMessageEvent, kw):
         name, count = self._parse_card_arg(kw)
         if not name:
-            yield event.plain_result("用法：kards del 卡名 [x2]")
+            yield event.plain_result("用法：kards 删 卡名 [x2]")
             return
         matches = manual_deck.find_cards(name)
         if not matches:
@@ -868,7 +1029,22 @@ class BiliKards(Star):
         manual_deck.save_deck(deck, key)
         yield event.plain_result("手动卡组已清空。")
 
-    async def _manual_show(self, event: AstrMessageEvent):
+    async def _manual_show(self, event: AstrMessageEvent, kw: str = ""):
+        # 带卡组码文本时直接解析生成卡组图，不依赖手动卡组
+        kw = (kw or "").strip()
+        if kw:
+            try:
+                deck = deck_code.decode_deck_code(kw)
+            except deck_code.DeckCodeError as exc:
+                yield event.plain_result("卡组码解析失败：" + str(exc))
+                return
+            except Exception as exc:
+                self.logger.warning("Deck code parse failed: %s", exc)
+                yield event.plain_result("卡组码解析失败，请检查代码是否完整")
+                return
+            async for result in self._deck_reply(event, kw):
+                yield result
+            return
         deck = manual_deck.load_deck(self._deck_user_key(event))
         try:
             decoded = manual_deck.build_decoded(deck)
@@ -876,7 +1052,8 @@ class BiliKards(Star):
             yield event.plain_result(str(exc))
             return
         try:
-            cards_path, info_path = await deck_image.render_deck_images(decoded)
+            session_id = str(event.get_session_id() or "")
+            cards_path, info_path = await deck_image.render_deck_images(decoded, session_id)
         except Exception as exc:
             self.logger.warning("Manual deck image render failed: %s", exc)
             yield event.plain_result(deck_code.format_deck(decoded))
@@ -893,6 +1070,16 @@ class BiliKards(Star):
             f"{decoded.total} 张（含 HQ {decoded.total + deck_code.HQ_COUNT} 张）"
             " · 卡图 + 信息图"
         )
+        # 附上可复制的卡组码
+        try:
+            deck_code_text = manual_deck._synthesize_code(
+                {card.import_id: card.count for card in decoded.cards},
+                decoded.main_faction,
+                decoded.ally_faction,
+            )
+            caption += "\n" + deck_code_text
+        except ValueError:
+            pass
         yield event.chain_result(
             _chain_with_pics(caption, [str(cards_path), str(info_path)])
         )
@@ -919,27 +1106,34 @@ class BiliKards(Star):
         """Send one page of a paged card search."""
         start = (state.page - 1) * SEARCH_PAGE_SIZE
         ids = state.ids[start : start + SEARCH_PAGE_SIZE]
-        lines = [
-            f"搜索「{state.query}」：第 {state.page}/{state.pages} 页，"
-            f"共 {len(state.ids)} 张"
-        ]
-        lines.extend(
-            f"{number}. " + self._card_label(import_id)
-            for number, import_id in enumerate(ids, 1)
-        )
-        if state.page < state.pages:
-            lines.append("发送 # 查看下一页")
-        else:
-            lines.append("已经是最后一页，重新搜索可换关键词")
-        text = "\n".join(lines)
+        lines = []
+        for import_id in ids:
+            if lines:
+                lines.append("")
+            info = deck_code.CARDS.get(import_id)
+            if info:
+                # 只输出费用、中文名称、国家
+                cost = f"{info[6]}K"
+                name_zh = info[1]
+                faction = deck_code.FACTION_CN.get(info[3], info[3]) or info[3]
+                lines.append(f"费用 {cost} · {name_zh} · {faction}")
+            else:
+                lines.append(f"未找到卡牌：{import_id}")
+        # 添加分页信息
+        page_info = f"第 {state.page} / {state.pages} 页 · 发送 # 翻页"
+        text = _clean_plain(page_info + "\n\n" + "\n".join(lines))
         if not self._send_pics():
             yield event.plain_result(text)
             return
 
         try:
+            session_id = str(event.get_session_id() or "")
+            items = self._search_items(ids)
+            for item in items:
+                item["session_id"] = session_id
             path = await asyncio.to_thread(
                 deck_image.render_search_grid,
-                self._search_items(ids),
+                items,
                 state.query,
                 SEARCH_PAGE_SIZE,
                 state.page,
@@ -958,6 +1152,24 @@ class BiliKards(Star):
         yield event.plain_result(text)
         yield event.chain_result([Image.fromFileSystem(str(path))])
 
+    @staticmethod
+    def _collect_tool_text(results) -> str:
+        """把 yield 出来的消息链转成文字，供 llm_tool return 给大模型。"""
+        texts = []
+        for result in results:
+            chain = getattr(result, "chain", None) or []
+            parts = []
+            for comp in chain:
+                text = getattr(comp, "text", None)
+                if text:
+                    parts.append(str(text))
+                elif getattr(comp, "type", "") == "image" or hasattr(comp, "file"):
+                    parts.append("（图片）")
+            block = "\n".join(p for p in parts if p)
+            if block:
+                texts.append(block)
+        return "\n".join(texts).strip()
+
     async def _manual_search(self, event: AstrMessageEvent, kw):
         name = (kw or "").strip()
         if not name:
@@ -965,6 +1177,7 @@ class BiliKards(Star):
                 "用法：kards s 关键词（也可用 search/搜索）\n"
                 "支持空格分隔多条件（如：德国 坦克 6K2/5/4 闪击）\n"
                 "费用/行动可用 6K 或 6K2，攻防可用 5/4 或 攻5 防4\n"
+                "ID 精确筛选（区分大小写）：kards s :SE:，也可组合 kards s :SE: 步兵\n"
                 f"结果超过 {SEARCH_PAGE_SIZE} 张时会自动分页，发送 # 翻页"
             )
             return
@@ -993,7 +1206,250 @@ class BiliKards(Star):
     @filter.event_message_type(
         filter.EventMessageType.PRIVATE_MESSAGE | filter.EventMessageType.GROUP_MESSAGE
     )
-    async def search_next_page(self, event: AstrMessageEvent):
+    @filter.command("ks")
+    async def ks_search(self, event: AstrMessageEvent, kw: GreedyStr):
+        """独立搜卡指令：#ks 关键词，效果同 kards s。"""
+        async for result in self._manual_search(event, (kw or "").strip()):
+            yield result
+        return
+
+    # ---------- 卡图对抗检索 ----------
+    @staticmethod
+    def _get_art_searcher():
+        """懒加载全库卡图特征检索器，进程内复用。"""
+        # 子模块可能因插件重载而残留旧代码，比对版本号后强制刷新
+        global cas
+        try:
+            import importlib
+
+            if getattr(cas, "CACHE_VERSION", None) != importlib.import_module(
+                f"{__package__}.card_adversarial_search"
+            ).CACHE_VERSION:
+                cas = importlib.reload(cas)
+        except Exception:
+            pass
+        searcher = _art_searcher.get("instance")
+        if searcher is None or getattr(
+            searcher, "cache_version", None
+        ) != getattr(cas, "CACHE_VERSION", None):
+            cache_dir = str(data_paths.CARD_CACHE_DIR)
+            if not os.path.isdir(cache_dir):
+                return None
+            try:
+                searcher = cas.CardSearcher(cache_dir)
+                searcher.cache_version = getattr(cas, "CACHE_VERSION", None)
+            except Exception as exc:
+                logger.warning("卡图检索器初始化失败: %s", exc)
+                return None
+            _art_searcher["instance"] = searcher
+        return searcher
+
+    @staticmethod
+    def _art_search_result_text(result) -> str:
+        """把检索结果格式化成一段中文说明。"""
+        best_name, best_sim = result["best"]
+        verdict = result["verdict"]
+        top = result.get("top") or []
+        if verdict == "reject" or not best_name:
+            return "傻福amiya"
+        import_id = _art_name_to_id(best_name)
+        lines = []
+        if verdict == "hit":
+            info = deck_code.CARDS.get(import_id) if import_id else None
+            title = info[1] if info and len(info) > 1 else import_id
+            lines.append(f"认出来了：{title}（{import_id}）")
+            lines.append(f"相似度 {best_sim:.1%}")
+        else:
+            # 候选区：图很可能就是某张卡，但变形太重或不在库里，给候选让人自己认
+            lines.append(f"拿不准，最像的几张（相似度 {best_sim:.1%}）")
+            for i, (name, sim) in enumerate(top, 1):
+                cid = _art_name_to_id(name)
+                info = deck_code.CARDS.get(cid) if cid else None
+                label = info[1] if info and len(info) > 1 else cid
+                lines.append(f"{i}. {label}（{cid}）{sim:.1%}")
+            lines.append("确认是哪张可以回复序号，或直接发卡名")
+        return "\n".join(lines)
+
+    async def _manual_art_search(self, event: AstrMessageEvent, payload: str):
+        """识别卡图：对收到的图片做对抗检索。
+
+        支持反色、裁剪、马赛克、模糊及其组合，纯本地相似度计算。
+        """
+        images = [item for item in event.get_messages() if isinstance(item, Image)]
+        if not images:
+            # 没图时武装等待：60 秒内该用户发的下一张图会自动触发识别
+            key = self._art_key(event)
+            now = time.time()
+            for k in list(_art_awaiting_image):
+                if now - _art_awaiting_image[k] > ART_AWAIT_TTL:
+                    _art_awaiting_image.pop(k, None)
+            _art_awaiting_image[key] = time.time() + ART_AWAIT_TTL
+            yield event.plain_result(
+                "好，发图吧（60 秒内有效），收到就认"
+            )
+            return
+
+        searcher = self._get_art_searcher()
+        if searcher is None:
+            yield event.plain_result("卡图库还没准备好，稍后再试")
+            return
+
+        local_path = ""
+        try:
+            local_path = await images[0].convert_to_file_path()
+        except Exception as exc:
+            logger.warning("卡图下载失败: %s", exc)
+            yield event.plain_result("图片下载失败，重发一次试试")
+            return
+        self._forget_recent_art_image(event)
+        async for result in self._run_art_search(event, local_path):
+            yield result
+
+    # ---------- 识图辅助 ----------
+
+    @staticmethod
+    def _art_key(event: AstrMessageEvent) -> str:
+        return f"{event.get_session_id() or ''}|{event.get_sender_id() or ''}"
+
+    def _remember_art_image(self, event: AstrMessageEvent, local_path: str) -> None:
+        if not local_path:
+            return
+        now = time.time()
+        for key, (_, ts) in list(_art_recent_images.items()):
+            if now - ts > ART_RECENT_TTL:
+                _art_recent_images.pop(key, None)
+        _art_recent_images[self._art_key(event)] = (local_path, now)
+
+    def _take_recent_art_image(self, event: AstrMessageEvent) -> str:
+        key = self._art_key(event)
+        item = _art_recent_images.get(key)
+        if not item:
+            return ""
+        path, ts = item
+        if time.time() - ts > ART_RECENT_TTL:
+            _art_recent_images.pop(key, None)
+            return ""
+        if not Path(path).exists():
+            _art_recent_images.pop(key, None)
+            return ""
+        return path
+
+    def _forget_recent_art_image(self, event: AstrMessageEvent) -> None:
+        _art_recent_images.pop(self._art_key(event), None)
+
+    async def _run_art_search(self, event: AstrMessageEvent, local_path: str):
+        searcher = self._get_art_searcher()
+        if searcher is None:
+            yield event.plain_result("卡图库还没准备好，稍后再试")
+            return
+
+        try:
+            from PIL import Image as PILImage
+
+            with PILImage.open(local_path) as pil_img:
+                pil_img.load()
+                query = pil_img.convert("RGB").copy()
+        except Exception as exc:
+            logger.warning("卡图解析失败: %s", exc)
+            yield event.plain_result("这张图解析不了，换一张试试")
+            return
+
+        try:
+            result = await asyncio.to_thread(searcher.search, query)
+        except Exception as exc:
+            logger.warning("卡图检索异常: %s", exc)
+            yield event.plain_result("检索出错了，稍后再试")
+            return
+
+        logger.info(
+            "卡图检索: 缓存=%s 变体=%s 结果=%s %.4f",
+            os.path.basename(getattr(searcher, "cache_file", "") or ""),
+            searcher.grids[0].shape[1] if searcher.grids else "?",
+            result.get("best", ("", 0))[0],
+            result.get("best", ("", 0))[1],
+        )
+
+        text = self._art_search_result_text(result)
+        if result["verdict"] == "hit":
+            import_id = _art_name_to_id(result["best"][0])
+            state = SearchPage(
+                query=import_id or "",
+                ids=[import_id] if import_id else [],
+                page=1,
+                expires_at=time.time() + SEARCH_PAGE_TTL,
+            )
+            if import_id and import_id in deck_code.CARDS:
+                _search_pages[str(event.get_sender_id())] = state
+                async for chunk in self._send_single_card(event, state, 1, sole=True):
+                    yield chunk
+                return
+        yield event.plain_result(text)
+
+    @filter.event_message_type(
+        filter.EventMessageType.PRIVATE_MESSAGE | filter.EventMessageType.GROUP_MESSAGE
+    )
+    async def remember_art_image(self, event: AstrMessageEvent, *args, **kwargs):
+        """Cache the newest image so a later text-only request can still find it.
+
+        Users often send the picture first and then type 「认卡」 separately.
+        Images are stored per session+sender for a few minutes.
+        """
+        images = [item for item in event.get_messages() if isinstance(item, Image)]
+        if not images:
+            return
+        if _diy_mode_key(event) in _diy_mode:
+            return
+        # 本条消息自身带识图指令时交给指令处理，避免重复响应
+        text_now = event.get_message_str() or ""
+        if re.search(r"(^|[\s/#])art\b", text_now, re.IGNORECASE) or any(
+            word in text_now for word in MANUAL_ART_SEARCH_ALIASES
+        ):
+            return
+        try:
+            local_path = await images[-1].convert_to_file_path()
+        except Exception as exc:
+            self.logger.debug("暂存识图用图片失败: %s", exc)
+            return
+        # 框架给的可能是临时文件，复制一份到自己目录，避免过期被删
+        try:
+            cache_dir = Path(__file__).parent / "data" / "art_cache"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            for old in cache_dir.glob("*.jpg"):
+                if time.time() - old.stat().st_mtime > ART_RECENT_TTL:
+                    old.unlink(missing_ok=True)
+            target = cache_dir / f"art_{int(time.time() * 1000)}.jpg"
+            from PIL import Image as PILImage
+
+            with PILImage.open(local_path) as pil_img:
+                pil_img.convert("RGB").save(target, format="JPEG", quality=92)
+            local_path = str(target)
+        except Exception as exc:
+            self.logger.debug("复制识图图片失败，直接用原路径: %s", exc)
+        self._remember_art_image(event, local_path)
+        self.logger.debug("已暂存识图图片: %s", local_path)
+
+        # 若此前发过 art 并在等待窗口内，直接识别这张图
+        key = self._art_key(event)
+        expires_at = _art_awaiting_image.pop(key, 0.0)
+        if expires_at and time.time() <= expires_at:
+            async for result in self._run_art_search(event, local_path):
+                yield result
+            return
+
+    @filter.event_message_type(
+        filter.EventMessageType.PRIVATE_MESSAGE | filter.EventMessageType.GROUP_MESSAGE
+    )
+    @filter.command("art")
+    async def art_search(self, event: AstrMessageEvent, kw: GreedyStr):
+        """独立识图指令：#art，配合图片识别卡牌。"""
+        async for result in self._manual_art_search(event, (kw or "").strip()):
+            yield result
+        return
+
+    @filter.event_message_type(
+        filter.EventMessageType.PRIVATE_MESSAGE | filter.EventMessageType.GROUP_MESSAGE
+    )
+    async def search_next_page(self, event: AstrMessageEvent, *args, **kwargs):
         """Advance a paged card search when the user sends ``#``."""
         raw = str(getattr(event.message_obj, "message_str", "") or "").strip()
         # `#` is also an AstrBot wake prefix, so it is removed from the
@@ -1037,7 +1493,7 @@ class BiliKards(Star):
             scope = f"全部结果第 {number} 个"
         else:
             yield event.plain_result(
-                f"序号超出范围：搜索「{state.query}」共 {total} 张，本页 {len(page_ids)} 张"
+                _clean_plain(f"序号超出范围：搜索 {state.query} 共 {total} 张，本页 {len(page_ids)} 张")
             )
             return
 
@@ -1046,15 +1502,14 @@ class BiliKards(Star):
             yield event.plain_result(f"未找到卡牌：{import_id}")
             return
 
-        yield event.plain_result(
-            f"搜索「{state.query}」{scope}：{self._card_label(import_id)}"
-        )
-
         if self._send_pics():
             try:
+                session_id = str(event.get_session_id() or "")
+                item = self._search_items([import_id])[0]
+                item["session_id"] = session_id
                 path = await asyncio.to_thread(
                     deck_image.render_single_card,
-                    self._search_items([import_id])[0],
+                    item,
                     state.query,
                     number,
                     total,
@@ -1062,41 +1517,14 @@ class BiliKards(Star):
                 yield event.chain_result([Image.fromFileSystem(str(path))])
             except Exception as exc:
                 self.logger.warning("Single card render failed: %s", exc)
-                yield event.plain_result("单卡图渲染失败，仅发送 JSON 信息")
+                yield event.plain_result("单卡图渲染失败，仅发送文字信息")
 
-        catalog = next(
-            (
-                card
-                for card in manual_deck.card_catalog()
-                if card.get("id") == import_id
-            ),
-            None,
-        )
-        if catalog is None:
-            catalog = {
-                "id": import_id,
-                "card_id": info[0],
-                "name": info[1] or info[2] or import_id,
-                "name_en": info[2] or "",
-                "faction": deck_code.FACTION_CN.get(info[3], info[3]),
-                "type": deck_code.TYPE_CN.get(info[4], info[4]),
-                "rarity": deck_code.RARITY_CN.get(info[5], info[5]),
-                "cost": info[6],
-                "operation": info[7],
-                "attack": info[8],
-                "defense": info[9],
-            }
-        brief = {
-            "稀有度": catalog.get("rarity_cn") or catalog.get("rarity") or "",
-            "ID": catalog.get("id") or import_id,
-            "国家": catalog.get("faction_cn") or catalog.get("faction") or "",
-        }
-        yield event.plain_result(json.dumps(brief, ensure_ascii=False, indent=2))
+        yield event.plain_result(_card_plain(import_id, info))
 
     @filter.event_message_type(
         filter.EventMessageType.PRIVATE_MESSAGE | filter.EventMessageType.GROUP_MESSAGE
     )
-    async def search_pick_card(self, event: AstrMessageEvent):
+    async def search_pick_card(self, event: AstrMessageEvent, *args, **kwargs):
         """Send a single card image plus JSON when the user types `#第N个`."""
         raw = str(getattr(event.message_obj, "message_str", "") or "").strip()
         # Strip wake prefixes in any order: `#第1个`, `##第1个`, `/#第1个`.
@@ -1125,6 +1553,11 @@ class BiliKards(Star):
 
     async def _manual_alias(self, event: AstrMessageEvent, kw):
         text = (kw or "").strip()
+        # 别名增删需要管理员权限
+        allowed = _is_admin(event)
+        if not allowed:
+            yield event.plain_result("需要管理员权限")
+            return
         if not text or text.lower() in {"help", "帮助", "?"}:
             yield event.plain_result(
                 "别名用法：\n"
@@ -1273,6 +1706,11 @@ class BiliKards(Star):
 
     async def _manual_fix(self, event: AstrMessageEvent, kw):
         """Correct one field of an imported card, or list its current fields."""
+        # 修改卡牌字段需要管理员权限
+        allowed = _is_admin(event)
+        if not allowed:
+            yield event.plain_result("需要管理员权限")
+            return
         text = (kw or "").strip()
         fields = "、".join(item[1] for item in FIX_FIELDS.values())
         if not text or text.lower() in {"help", "帮助", "?"}:
@@ -1507,13 +1945,14 @@ class BiliKards(Star):
         lines.append("识别有误可用 kards fix <字段> <新值> 修正")
         yield event.plain_result("\n".join(lines))
 
-    async def _import_card_image(self, event, image, card_id):
+    async def _import_card_image(self, event, image, card_id, original_card_id=None):
         """Recognize one image and merge the extracted card into the table.
 
         Args:
             event: Message event used for the reply.
             image: AstrBot ``Image`` component taken from the message.
-            card_id: Card art id supplied with the import command.
+            card_id: Card art id for recognition (temporary short code).
+            original_card_id: Original card ID from import command (for draft mode).
         """
         try:
             path = await image.convert_to_file_path()
@@ -1525,6 +1964,9 @@ class BiliKards(Star):
         sender = str(event.get_sender_id())
         draft = _temp_drafts.get(sender)
         is_draft = bool(draft and draft.get("temp_id") == card_id)
+        # 移除覆盖逻辑，始终使用传入的 card_id 进行识别
+        # if original_card_id and not is_draft:
+        #     card_id = original_card_id
         try:
             summary = await web_api.recognize_card(data, card_id, commit=not is_draft)
         except web_api.CardImportError as exc:
@@ -1557,11 +1999,13 @@ class BiliKards(Star):
                         seen.add(key)
                 draft.setdefault("created_at", time.time())
                 _save_temp_drafts()
+        # 在回复中显示临时短码
+        display_id = card_id
         lines = [
             (
                 f"卡图识别草稿（临时短码 {card_id}）：识别到 {len(results)} 张"
                 if is_draft
-                else f"卡牌导入完成：识别到 {len(results)} 张"
+                else f"卡牌导入完成（临时短码 {display_id}）：识别到 {len(results)} 张"
             ),
             f"新增 {summary['added']} · 更新 {summary['updated']} · "
             f"未变 {summary['unchanged']} · 共 {summary['total']} 张",
@@ -1730,7 +2174,7 @@ class BiliKards(Star):
             yield event.plain_result(
                 f"已进入 DIY 模式，正在编辑 {card_id}\n"
                 "模式内每条消息只修改这张卡，并自动保存，例如：\n"
-                "名=闪电部队 阵营=德国 类型=坦克 费=3 攻=4 防=2 描述=闪击\n"
+                "名=闪电部队 阵营=德国 类型=坦克 费=3 攻=4 防=2 描述=闪击 字号=27 行距=1.2 版本=海战\n"
                 "直接附图可当卡图；也可用 JSON：{\"name\":\"测试卡\",\"cost\":2}\n"
                 "kards diy help 查看用法 | kards diy list 查看已保存\n"
                 + tail
@@ -1845,6 +2289,83 @@ class BiliKards(Star):
             yield result
         _diy_enter_mode(event, card_id, spec, art)
 
+    async def _diy_update(self, event: AstrMessageEvent):
+        """Import the current DIY card into the local card table.
+
+        In DIY mode ``kards update`` is the same operation as ``kards import``
+        with a JSON payload built from the active design.  When a card with the
+        same name already exists, ``import_cards`` updates that row instead of
+        creating a duplicate.  Outside DIY mode the caller uses the ordinary
+        import entry point with its original argument.
+        """
+        key = _diy_mode_key(event)
+        state = _diy_mode.get(key)
+        if not state:
+            async for result in self._manual_import(event, ""):
+                yield result
+            return
+
+        spec = dict(state.get("spec") or {})
+        card_id = str(state.get("id") or spec.get("id") or "").strip()
+        name_zh = str(spec.get("name") or spec.get("name_zh") or "").strip()
+        name_en = str(spec.get("name_en") or "").strip()
+        if not card_id:
+            yield event.plain_result("当前 DIY 卡没有 ID，无法收录。")
+            return
+        if not name_zh and not name_en:
+            yield event.plain_result("当前 DIY 卡没有卡名，无法收录。")
+            return
+
+        def as_int(value):
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                return 0
+
+        # Chinese ability labels in DIY designs use the renderer's display
+        # names.  Store their canonical keys so searches/tags keep working.
+        keyword_keys = {key: name for name, key in deck_code.KEYWORD_CN.items()}
+        keyword_keys.update(
+            {name: key for name, key in deck_code.KEYWORD_ALIASES.items()}
+        )
+        keywords: list[str] = []
+        for raw_keyword in spec.get("keywords") or []:
+            text = str(raw_keyword or "").strip()
+            if not text:
+                continue
+            key = keyword_keys.get(text, text)
+            labelled = re.fullmatch(r"(重甲|情报)\s*([123])", key)
+            if labelled:
+                base = "heavyArmor" if labelled.group(1) == "重甲" else "intel"
+                key = f"{base}:{labelled.group(2)}"
+            if key not in keywords:
+                keywords.append(key)
+
+        from . import card_template
+
+        entry = {
+            "importId": card_id,
+            "cardId": card_id,
+            "nameZh": name_zh,
+            "nameEn": name_en,
+            "faction": spec.get("faction") or "Neutral",
+            "cardType": spec.get("card_type") or "infantry",
+            "rarity": spec.get("rarity") or "Standard",
+            "kredits": as_int(spec.get("cost")),
+            "operationCost": as_int(spec.get("operation_cost")),
+            "attack": as_int(spec.get("attack")),
+            "defense": as_int(spec.get("defense")),
+            "description": card_template._normalize_description(
+                spec.get("description")
+            ),
+            "keywords": keywords,
+        }
+        if spec.get("tags"):
+            entry["tags"] = list(spec["tags"])
+        payload = json.dumps([entry], ensure_ascii=False)
+        async for result in self._manual_import(event, payload):
+            yield result
+
     async def _deck_reply(self, event: AstrMessageEvent, code):
         """Decode a deck code and yield a caption plus a rendered image."""
         code = (code or "").strip()
@@ -1883,7 +2404,8 @@ class BiliKards(Star):
             return
 
         try:
-            cards_path, info_path = await deck_image.render_deck_images(deck)
+            session_id = str(event.get_session_id() or "")
+            cards_path, info_path = await deck_image.render_deck_images(deck, session_id)
         except Exception as exc:
             self.logger.warning("Deck image render failed: %s", exc)
             yield event.plain_result(deck_code.format_deck(deck))
@@ -1891,7 +2413,8 @@ class BiliKards(Star):
 
         yield event.chain_result(
             _chain_with_pics(
-                caption + " · 卡图 + 信息图", [str(cards_path), str(info_path)]
+                caption + " · 卡图 + 信息图\n" + deck.raw,
+                [str(cards_path), str(info_path)],
             )
         )
 
@@ -1906,7 +2429,17 @@ class BiliKards(Star):
     @filter.event_message_type(
         filter.EventMessageType.PRIVATE_MESSAGE | filter.EventMessageType.GROUP_MESSAGE
     )
-    async def import_pending_card_image(self, event: AstrMessageEvent):
+    @filter.command("kd")
+    async def kd_deck(self, event: AstrMessageEvent, code: GreedyStr):
+        """独立卡组码解析指令：#kd 卡组码，效果同 kardsdeck。"""
+        async for result in self._deck_reply(event, (code or "").strip()):
+            yield result
+        return
+
+    @filter.event_message_type(
+        filter.EventMessageType.PRIVATE_MESSAGE | filter.EventMessageType.GROUP_MESSAGE
+    )
+    async def import_pending_card_image(self, event: AstrMessageEvent, *args, **kwargs):
         """Import images sent after ``kards import <id>``.
 
         A command arms the current session for one minute.  Every image from
@@ -1942,13 +2475,19 @@ class BiliKards(Star):
         card_id = ""
         matched_key = ""
         expires_at = 0.0
+        raw_card_id = ""  # 原始卡牌 ID，用于后续确认
         for key in (session_key, sender):
             if not key:
                 continue
             pending = _pending_import.get(key)
             if not pending:
                 continue
-            pending_id, pending_expiry, allowed_sender = pending
+            # 兼容旧格式：2 元组 (card_id, expires, sender)
+            if len(pending) == 3:
+                pending_id, pending_expiry, allowed_sender = pending
+                raw_card_id = pending_id
+            else:
+                pending_id, pending_expiry, allowed_sender, raw_card_id = pending
             if allowed_sender and allowed_sender != sender:
                 continue
             card_id, expires_at, matched_key = pending_id, pending_expiry, key
@@ -1977,11 +2516,11 @@ class BiliKards(Star):
                 )
                 return
         if matched_key and time.time() > expires_at:
+            # `kards import` arms pending image recognition for one minute.
+            # Once that window ends, do not inspect/send a reply for images sent
+            # afterwards; just clear the stale pending state quietly.
             _pending_import.pop(matched_key, None)
             _save_pending_imports()
-            yield event.plain_result(
-                "卡图导入已超时，请重新发送 kards import <卡牌ID>。"
-            )
             return
 
         # Keep the pending state until its one-minute expiry so several images
@@ -1993,13 +2532,37 @@ class BiliKards(Star):
             card_id,
         )
         for image in images:
-            async for result in self._import_card_image(event, image, card_id):
+            # 每张图片生成新的随机短码，使用原始卡牌 ID 进行识别
+            temp_id = _new_temp_card_id()
+            async for result in self._import_card_image(event, image, temp_id, raw_card_id):
                 yield result
 
     @filter.event_message_type(
         filter.EventMessageType.PRIVATE_MESSAGE | filter.EventMessageType.GROUP_MESSAGE
     )
-    async def diy_mode_message(self, event: AstrMessageEvent):
+    async def art_search_message(self, event: AstrMessageEvent, *args, **kwargs):
+        """发图并带「识图/认卡/猜卡/art」等词时，自动做卡图对抗检索。"""
+        text = (event.get_message_str() or "").strip()
+        if not text:
+            return
+        # 命令形式由 kards art / #art 自己处理
+        if re.search(r"(^|\s)(kards|#?art)\b", text, re.IGNORECASE):
+            return
+        keywords = MANUAL_ART_SEARCH_ALIASES | {"art"}
+        if not any(k in text.lower() for k in keywords):
+            return
+        images = [item for item in event.get_messages() if isinstance(item, Image)]
+        if not images:
+            return
+        if _diy_mode_key(event) in _diy_mode:
+            return
+        async for result in self._manual_art_search(event, text):
+            yield result
+
+    @filter.event_message_type(
+        filter.EventMessageType.PRIVATE_MESSAGE | filter.EventMessageType.GROUP_MESSAGE
+    )
+    async def diy_mode_message(self, event: AstrMessageEvent, *args, **kwargs):
         """Apply every message to the single card bound to this DIY session."""
         key = _diy_mode_key(event)
         state = _diy_mode.get(key)
@@ -2070,6 +2633,7 @@ class BiliKards(Star):
             MANUAL_SEARCH_ALIASES
             | MANUAL_ALIAS_ALIASES
             | MANUAL_IMPORT_ALIASES
+            | MANUAL_UPDATE_ALIASES
             | MANUAL_CONFIRM_ALIASES
             | MANUAL_CANCEL_ALIASES
             | MANUAL_REVIEW_ALIASES
@@ -2085,6 +2649,7 @@ class BiliKards(Star):
             | MANUAL_DECK_MAIN_ALIASES
             | MANUAL_DECK_ALLY_ALIASES
             | MANUAL_DIY_ALIASES
+            | MANUAL_BUG_ALIASES
         )
         if sub not in cheap_manual:
             uid = event.get_sender_id()
@@ -2107,6 +2672,15 @@ class BiliKards(Star):
         if sub in MANUAL_IMPORT_ALIASES:
             async for result in self._manual_import(event, kw):
                 yield result
+            return
+
+        if sub in MANUAL_UPDATE_ALIASES:
+            if _diy_mode_key(event) in _diy_mode:
+                async for result in self._diy_update(event):
+                    yield result
+            else:
+                async for result in self._manual_import(event, kw):
+                    yield result
             return
 
         if sub in MANUAL_CONFIRM_ALIASES:
@@ -2165,7 +2739,7 @@ class BiliKards(Star):
             return
 
         if sub in MANUAL_DECK_SHOW_ALIASES:
-            async for result in self._manual_show(event):
+            async for result in self._manual_show(event, kw):
                 yield result
             return
 
@@ -2181,6 +2755,66 @@ class BiliKards(Star):
 
         if sub in MANUAL_DIY_ALIASES:
             async for result in self._manual_diy(event, kw):
+                yield result
+            return
+
+        if sub in MANUAL_BUG_ALIASES:
+            # 反馈命令需要至少一个描述内容
+            if not kw:
+                yield event.plain_result("用法：kards bug <反馈内容>\nkards bug undo 撤销自己刚提交的反馈（30 分钟内）\n管理员：kards bug list / kards bug close <编号> / kards bug del <编号>")
+                return
+
+        if sub in MANUAL_ART_SEARCH_ALIASES:
+            async for result in self._manual_art_search(event, kw):
+                yield result
+            return
+
+        if sub in KB_ALIASES:
+            async for result in self._kb_add(event, kw):
+                yield result
+            return
+
+        if sub in KB_ALIASES:
+            async for result in self._kb_add(event, kw):
+                yield result
+            return
+            kw_parts = kw.split(None, 1)
+            kw_sub = kw_parts[0].lower() if kw_parts else ""
+            kw_rest = kw_parts[1].strip() if len(kw_parts) > 1 else ""
+            # 撤销自己最近提交的反馈
+            if kw_sub in {"undo", "撤销", "撤回"}:
+                async for result in self._bug_undo(event):
+                    yield result
+                return
+            # 管理员命令
+            if kw_sub in {"list", "列表"} and not kw_rest:
+                async for result in self._bug_list(event, ""):
+                    yield result
+                return
+            if kw_sub in {"list", "列表"} and kw_rest:
+                async for result in self._bug_list(event, kw_rest):
+                    yield result
+                return
+            if kw_sub in {"close", "关闭"}:
+                if not kw_rest:
+                    yield event.plain_result("用法：kards bug close <编号>")
+                    return
+                async for result in self._bug_close(event, kw_rest):
+                    yield result
+                return
+            if kw_sub in {"del", "delete", "删除"}:
+                if not kw_rest:
+                    yield event.plain_result("用法：kards bug del <编号>")
+                    return
+                async for result in self._bug_delete(event, kw_rest):
+                    yield result
+                return
+            if re.fullmatch(r"FB-\d+", kw.strip(), re.IGNORECASE):
+                async for result in self._bug_detail(event, kw):
+                    yield result
+                return
+            # 普通用户提交反馈
+            async for result in self._bug_report(event, kw):
                 yield result
             return
 
@@ -2206,6 +2840,13 @@ class BiliKards(Star):
                     items = []
                 if not items:
                     yield event.plain_result("官方动态拉取失败，请稍后再试")
+                    return
+                if arg.lower() in {"json", "json文件", "json 文件"}:
+                    import json as _json
+                    out = r'C:\Users\Administrator\Documents\默认项目\kards_news_list.json'
+                    with open(out, 'w', encoding='utf-8') as fh:
+                        _json.dump(items, fh, ensure_ascii=False, indent=2)
+                    yield event.file_result(out, 'kards_news_list.json')
                     return
                 lines = [f"KARDS 官方动态（最新 {len(items)} 条）："]
                 for i, item in enumerate(items, 1):
@@ -2343,7 +2984,224 @@ class BiliKards(Star):
             lines.append(f"- {item['name']}（{item['id']}）")
         if summary.get("backup"):
             lines.append("备份：" + summary["backup"])
+        # 发送文字确认消息
         yield event.plain_result("\n".join(lines))
+        
+        # 发送卡图
+        if self._send_pics() and summary.get("cards"):
+            try:
+                # 构造卡片列表用于渲染
+                cards_for_render = []
+                for item in summary["cards"]:
+                    card_id = item.get("id")
+                    info = deck_code.CARDS.get(card_id)
+                    if info:
+                        cards_for_render.append({
+                            "card_id": card_id,
+                            "name": item.get("name", info[1]),
+                            "faction": info[3],
+                        })
+                
+                if cards_for_render:
+                    # 使用 render_search_grid 渲染所有卡片的网格图
+                    path = await asyncio.to_thread(
+                        deck_image.render_search_grid,
+                        cards_for_render,
+                        "确认导入",
+                        min(len(cards_for_render), 6),
+                        1,
+                        len(cards_for_render),
+                    )
+                    yield event.chain_result([Image.fromFileSystem(str(path))])
+            except Exception as exc:
+                self.logger.warning("Confirm draft image render failed: %s", exc)
+
+    async def _bug_report(self, event: AstrMessageEvent, desc: str):
+        """提交一个 BUG 或反馈。返回 FB-xxxx 编号。"""
+        report_id = _next_bug_id()
+        entry = {
+            "id": report_id,
+            "sender": str(event.get_sender_id()),
+            "session_id": str(event.get_session_id() or ""),
+            "desc": desc.strip(),
+            "created_at": time.time(),
+            "status": "open",
+        }
+        _bug_reports[report_id] = entry
+        _save_bug_reports()
+        yield event.plain_result(
+            f"已提交反馈，编号：{report_id}\n"
+            f"内容：{entry['desc'][:200]}{'...' if len(entry['desc'])>200 else ''}\n"
+            f"撤销：kards bug undo（{BUG_UNDO_WINDOW // 60} 分钟内）"
+        )
+
+
+    async def _kb_add(self, event: AstrMessageEvent, kw: str):
+        """添加知识库文档（需要审核或管理员权限）。"""
+        text = (kw or "").strip()
+        if not text:
+            yield event.plain_result("用法：kards kbadd <知识库名称> <文档URL或路径>")
+            return
+        
+        parts = text.split(None, 1)
+        if len(parts) < 2:
+            yield event.plain_result("用法：kards kbadd <知识库名称> <文档URL或路径>")
+            return
+        
+        kb_name, doc_url = parts[0].strip(), parts[1].strip()
+        detail = f"{kb_name} {doc_url}"
+        
+        # 检查管理员权限
+        allowed, review_id = _require_admin(event, "kb_add", detail)
+        if not allowed:
+            yield event.plain_result(
+                f"已向管理员提交知识库添加申请：{review_id}\n"
+                f"内容：{detail}"
+            )
+            return
+        
+        # 管理员直接执行
+        yield event.plain_result(f"正在添加知识库 {kb_name} 的文档...")
+        
+        # 获取知识库助手
+        kb_helper = await self.kb_mgr.get_kb_by_name(kb_name)
+        if not kb_helper:
+            yield event.plain_result(f"未找到知识库：{kb_name}")
+            return
+        
+        try:
+            # 从 URL 上传
+            doc = await kb_helper.upload_from_url(
+                url=doc_url,
+                chunk_size=512,
+                chunk_overlap=50,
+            )
+            yield event.plain_result(f"已添加知识库 {kb_name} 的文档：{doc.doc_name}")
+        except Exception as e:
+            self.logger.error(f"知识库添加失败：{e}")
+            yield event.plain_result(f"添加失败：{e}")
+
+
+
+    async def _bug_undo(self, event: AstrMessageEvent):
+        """撤销自己最近提交且未关闭的反馈（限时）。"""
+        sender = str(event.get_sender_id())
+        deadline = time.time() - BUG_UNDO_WINDOW
+        mine = sorted(
+            (
+                (rid, r)
+                for rid, r in _bug_reports.items()
+                if r.get("sender") == sender and r.get("status") == "open"
+            ),
+            key=lambda x: x[1].get("created_at", 0),
+            reverse=True,
+        )
+        if not mine:
+            yield event.plain_result("没有可撤销的反馈")
+            return
+        rid, entry = mine[0]
+        if entry.get("created_at", 0) < deadline:
+            yield event.plain_result(
+                f"最近一条 {rid} 已超过 {BUG_UNDO_WINDOW // 60} 分钟，不能撤销了\n"
+                "可以联系管理员用 kards bug del 删除"
+            )
+            return
+        del _bug_reports[rid]
+        _save_bug_reports()
+        yield event.plain_result(f"已撤销反馈：{rid}")
+
+    async def _bug_list(self, event: AstrMessageEvent, kw: str = ""):
+        """列出反馈列表（管理员）。"""
+        allowed = _is_admin(event)
+        if not allowed:
+            yield event.plain_result("需要管理员权限")
+            return
+        if not _bug_reports:
+            yield event.plain_result("暂无反馈记录")
+            return
+        status = kw.strip().lower() if kw else ""
+        filtered = [v for v in _bug_reports.values() if status == "" or v.get("status") == status]
+        lines = [f"共 {len(filtered)} 条反馈"]
+        for r in sorted(filtered, key=lambda x: x.get("created_at", 0), reverse=True):
+            rid = r.get("id", "")
+            title = r.get("desc", "")[:30] + ("…" if len(r.get("desc",""))>30 else "")
+            when = _fmt_bug_time(r.get("created_at", 0))
+            status_label = r.get("status", "open")
+            lines.append(f"{rid} · {status_label} · {when} · {title}")
+        yield event.plain_result("\n".join(lines))
+
+    async def _bug_detail(self, event: AstrMessageEvent, rid: str):
+        """显示反馈详情（管理员）。"""
+        allowed = _is_admin(event)
+        if not allowed:
+            yield event.plain_result("需要管理员权限")
+            return
+        rid = rid.strip().upper()
+        entry = _bug_reports.get(rid)
+        if not entry:
+            for key, val in _bug_reports.items():
+                if key.upper() == rid:
+                    rid = key
+                    entry = val
+                    break
+        if not entry:
+            yield event.plain_result(f"未找到反馈：{rid}")
+            return
+        when = _fmt_bug_time(entry.get("created_at", 0))
+        lines = [
+            f"反馈编号：{rid}",
+            f"状态：{entry.get('status', 'open')}",
+            f"提交时间：{when}",
+            f"发送者：{entry.get('sender', '')}",
+            f"会话：{entry.get('session_id', '')}",
+            "",
+            "内容：",
+            entry.get("desc", ""),
+        ]
+        yield event.plain_result("\n".join(lines))
+
+    async def _bug_close(self, event: AstrMessageEvent, rid: str):
+        """关闭反馈（管理员）。"""
+        allowed = _is_admin(event)
+        if not allowed:
+            yield event.plain_result("需要管理员权限")
+            return
+        rid = rid.strip().upper()
+        entry = _bug_reports.get(rid)
+        if not entry:
+            for key, val in _bug_reports.items():
+                if key.upper() == rid:
+                    rid = key
+                    entry = val
+                    break
+        if not entry:
+            yield event.plain_result(f"未找到反馈：{rid}")
+            return
+        entry["status"] = "closed"
+        entry["closed_at"] = time.time()
+        _save_bug_reports()
+        yield event.plain_result(f"已关闭反馈：{rid}")
+
+    async def _bug_delete(self, event: AstrMessageEvent, rid: str):
+        """删除反馈（管理员）。"""
+        allowed = _is_admin(event)
+        if not allowed:
+            yield event.plain_result("需要管理员权限")
+            return
+        rid = rid.strip().upper()
+        entry = _bug_reports.get(rid)
+        if not entry:
+            for key, val in _bug_reports.items():
+                if key.upper() == rid:
+                    rid = key
+                    entry = val
+                    break
+        if not entry:
+            yield event.plain_result(f"未找到反馈：{rid}")
+            return
+        del _bug_reports[rid]
+        _save_bug_reports()
+        yield event.plain_result(f"已删除反馈：{rid}")
 
     async def _cancel_draft(self, event: AstrMessageEvent):
         """Discard the waiting card draft for this sender."""
@@ -2430,6 +3288,43 @@ class BiliKards(Star):
                 elif kind == "import":
                     async for _ in self._manual_import(shim, entry.get("detail", "")):
                         pass
+
+                elif kind == "kb_add":
+                    # 处理知识库添加
+                    detail = entry.get("detail", "")
+                    yield event.plain_result(f"正在处理知识库添加：{detail}")
+                    try:
+                        kb_name, doc_url = detail.split(None, 1)
+                        kb_helper = await self.kb_mgr.get_kb_by_name(kb_name)
+                        if kb_helper:
+                            doc = await kb_helper.upload_from_url(
+                                url=doc_url,
+                                chunk_size=512,
+                                chunk_overlap=50,
+                            )
+                            shim.outputs.append(f"知识库添加成功：{doc.doc_name}")
+                        else:
+                            shim.outputs.append(f"未找到知识库：{kb_name}")
+                    except Exception as e:
+                        shim.outputs.append(f"添加失败：{e}")
+                elif kind == "kb_add":
+                    # 处理知识库添加
+                    detail = entry.get("detail", "")
+                    yield event.plain_result(f"正在处理知识库添加：{detail}")
+                    try:
+                        kb_name, doc_url = detail.split(None, 1)
+                        kb_helper = await self.kb_mgr.get_kb_by_name(kb_name)
+                        if kb_helper:
+                            doc = await kb_helper.upload_from_url(
+                                url=doc_url,
+                                chunk_size=512,
+                                chunk_overlap=50,
+                            )
+                            shim.outputs.append(f"知识库添加成功：{doc.doc_name}")
+                        else:
+                            shim.outputs.append(f"未找到知识库：{kb_name}")
+                    except Exception as e:
+                        shim.outputs.append(f"添加失败：{e}")
                 else:
                     yield event.plain_result("未知审核类型：" + str(kind))
                     return
@@ -2470,7 +3365,7 @@ class BiliKards(Star):
     @filter.event_message_type(
         filter.EventMessageType.PRIVATE_MESSAGE | filter.EventMessageType.GROUP_MESSAGE
     )
-    async def confirm_draft_message(self, event: AstrMessageEvent):
+    async def confirm_draft_message(self, event: AstrMessageEvent, *args, **kwargs):
         """Accept a plain “同意” after a draft import, or “取消” to discard it."""
         sender = str(event.get_sender_id())
         if sender not in _temp_drafts:
@@ -2499,7 +3394,7 @@ class BiliKards(Star):
     @llm_tool(name="kards_help")
     async def tool_help(self, event: AstrMessageEvent):
         """查看 KARDS 助手支持的全部命令和用法。"""
-        yield event.plain_result(HELP_TEXT)
+        return HELP_TEXT
 
     @llm_tool(name="kards_deck_parse")
     async def tool_deck_parse(self, event: AstrMessageEvent, code: str):
@@ -2508,8 +3403,10 @@ class BiliKards(Star):
         Args:
             code(string): 卡组码，通常以 %% 开头。
         """
+        results = []
         async for result in self._tool_kards(event, "deck", code):
-            yield result
+            results.append(result)
+        return self._collect_tool_text(results) or "完成"
 
     @llm_tool(name="kards_news")
     async def tool_news(self, event: AstrMessageEvent, index: str):
@@ -2518,14 +3415,26 @@ class BiliKards(Star):
         Args:
             index(string): 倒数第几条动态（1-20），留空查看最新动态，填 list 查看标题列表。
         """
+        texts = []
         async for result in self._tool_kards(event, "news", index):
-            yield result
+            chain = getattr(result, "chain", None) or []
+            parts = []
+            for comp in chain:
+                text = getattr(comp, "text", None)
+                if text:
+                    parts.append(str(text))
+                elif getattr(comp, "type", "") == "image" or hasattr(comp, "file"):
+                    parts.append("（图片）")
+            texts.append("\n".join(parts))
+        return "\n".join(t for t in texts if t) or "已直接发送给用户"
 
     @llm_tool(name="kards_news_refresh")
     async def tool_news_refresh(self, event: AstrMessageEvent):
         """跳过缓存，重新拉取 KARDS 官方 B 站动态。"""
+        results = []
         async for result in self._tool_kards(event, "刷新动态"):
-            yield result
+            results.append(result)
+        return self._collect_tool_text(results) or "完成"
 
     @llm_tool(name="kards_video_search")
     async def tool_video_search(self, event: AstrMessageEvent, keyword: str):
@@ -2534,8 +3443,10 @@ class BiliKards(Star):
         Args:
             keyword(string): 视频搜索关键词。
         """
+        results = []
         async for result in self._tool_kards(event, "now", keyword):
-            yield result
+            results.append(result)
+        return self._collect_tool_text(results) or "完成"
 
     @llm_tool(name="kards_card_search")
     async def tool_card_search(self, event: AstrMessageEvent, query: str):
@@ -2544,8 +3455,56 @@ class BiliKards(Star):
         Args:
             query(string): 搜索词，如“德国 坦克 6K2/5/4 闪击”。
         """
+        results = []
         async for result in self._manual_search(event, query):
-            yield result
+            results.append(result)
+        return self._collect_tool_text(results) or "完成"
+
+    @llm_tool(name="kards_art_search")
+    async def tool_art_search(
+        self, event: AstrMessageEvent, image_path: str = "", hint: str = ""
+    ):
+        """识别一张卡图，找出是哪张 KARDS 卡。
+
+        纯本地相似度检索，抗反色、裁剪、马赛克、模糊及其组合。
+        用户发来卡牌插画、变形图或马赛克图想认卡时调用。
+        无法确定时会如实说明，不会硬猜。
+
+        Args:
+            image_path(string): 卡图在本地的绝对路径。请先把用户发的图片保存到工作区，再传这个路径；留空则用该用户最近发送的图片。
+            hint(string): 可选提示，如卡牌名的一部分、国家等；留空即可。
+        """
+        path = (image_path or "").strip().strip('"').strip("'")
+        if path:
+            if not Path(path).exists():
+                # 模型可能给了相对路径，尝试在插件目录下解析
+                alt = Path(__file__).parent / path
+                if alt.exists():
+                    path = str(alt)
+                else:
+                    return f"找不到这张图：{path}"
+            return await self._art_tool_reply(event, path)
+
+        images = [item for item in event.get_messages() if isinstance(item, Image)]
+        if not images:
+            recent = self._take_recent_art_image(event)
+            if recent:
+                return await self._art_tool_reply(event, recent)
+            return "本条消息没有图片，请先把图保存到本地再把路径传进来，或让用户重新发图"
+
+        try:
+            local_path = await images[0].convert_to_file_path()
+        except Exception as exc:
+            logger.warning("卡图下载失败: %s", exc)
+            return "图片下载失败，让用户重发一次"
+        return await self._art_tool_reply(event, local_path)
+
+    async def _art_tool_reply(self, event: AstrMessageEvent, local_path: str) -> str:
+        """跑一次识图并把结果转成工具返回的纯文本。"""
+        results = []
+        async for result in self._run_art_search(event, local_path):
+            results.append(result)
+        return self._collect_tool_text(results) or "没认出来"
 
     @llm_tool(name="kards_alias_add")
     async def tool_alias_add(self, event: AstrMessageEvent, card: str, alias: str):
@@ -2555,8 +3514,10 @@ class BiliKards(Star):
             card(string): 卡牌名称或导入 ID。
             alias(string): 要添加的别名。
         """
+        results = []
         async for result in self._manual_alias(event, f"{card} ～ {alias}"):
-            yield result
+            results.append(result)
+        return self._collect_tool_text(results) or "完成"
 
     @llm_tool(name="kards_diy")
     async def tool_diy(self, event: AstrMessageEvent, spec: str):
@@ -2565,14 +3526,18 @@ class BiliKards(Star):
         Args:
             spec(string): 如“名=测试卡 阵营=美国 费=3”；list 列出已保存；show <ID> 渲染；save 字段=值 保存并渲染。
         """
+        results = []
         async for result in self._manual_diy(event, spec):
-            yield result
+            results.append(result)
+        return self._collect_tool_text(results) or "完成"
 
     @llm_tool(name="kards_alias_list")
     async def tool_alias_list(self, event: AstrMessageEvent):
         """查看当前已保存的全部卡牌别名。"""
+        results = []
         async for result in self._manual_alias(event, "list"):
-            yield result
+            results.append(result)
+        return self._collect_tool_text(results) or "完成"
 
     @llm_tool(name="kards_alias_delete")
     async def tool_alias_delete(self, event: AstrMessageEvent, alias: str):
@@ -2581,8 +3546,10 @@ class BiliKards(Star):
         Args:
             alias(string): 要删除的别名。
         """
+        results = []
         async for result in self._manual_alias(event, f"del {alias}"):
-            yield result
+            results.append(result)
+        return self._collect_tool_text(results) or "完成"
 
     @llm_tool(name="kards_import")
     async def tool_import(self, event: AstrMessageEvent, payload: str):
@@ -2591,8 +3558,22 @@ class BiliKards(Star):
         Args:
             payload(string): 卡牌 ID、JSON 数组或数据文件名；留空则生成两位 base62 临时 ID。
         """
+        results = []
         async for result in self._manual_import(event, payload):
-            yield result
+            results.append(result)
+        return self._collect_tool_text(results) or "完成"
+
+    @llm_tool(name="kards_update")
+    async def tool_update(self, event: AstrMessageEvent, payload: str = ""):
+        """双模式更新：DIY 模式内保存并渲染当前卡；模式外更新正式卡表。
+
+        Args:
+            payload(string): 模式外与 kards import 相同，可填卡牌 ID、JSON、文件名；留空生成临时短码。
+        """
+        results = []
+        async for result in self._tool_kards(event, "update", payload):
+            results.append(result)
+        return self._collect_tool_text(results) or "完成"
 
     @llm_tool(name="kards_setid")
     async def tool_setid(self, event: AstrMessageEvent, target: str, permanent_id: str):
@@ -2602,8 +3583,10 @@ class BiliKards(Star):
             target(string): 临时 ID 或卡牌名称。
             permanent_id(string): 新的 2 位正式 ID。
         """
+        results = []
         async for result in self._manual_set_id(event, f"{target} {permanent_id}"):
-            yield result
+            results.append(result)
+        return self._collect_tool_text(results) or "完成"
 
     @llm_tool(name="kards_fix")
     async def tool_fix(self, event: AstrMessageEvent, args: str):
@@ -2612,8 +3595,10 @@ class BiliKards(Star):
         Args:
             args(string): 如“阵营 德国”或“卡牌名 费用 3”。
         """
+        results = []
         async for result in self._manual_fix(event, args):
-            yield result
+            results.append(result)
+        return self._collect_tool_text(results) or "完成"
 
     @llm_tool(name="kards_deck_add")
     async def tool_deck_add(self, event: AstrMessageEvent, card: str, count: float = 1):
@@ -2624,8 +3609,10 @@ class BiliKards(Star):
             count(number): 添加张数，默认 1。
         """
         amount = max(1, int(count or 1))
+        results = []
         async for result in self._manual_add(event, f"{card} x{amount}"):
-            yield result
+            results.append(result)
+        return self._collect_tool_text(results) or "完成"
 
     @llm_tool(name="kards_deck_remove")
     async def tool_deck_remove(self, event: AstrMessageEvent, card: str, count: float = 1):
@@ -2636,26 +3623,34 @@ class BiliKards(Star):
             count(number): 移除张数，默认 1。
         """
         amount = max(1, int(count or 1))
+        results = []
         async for result in self._manual_remove(event, f"{card} x{amount}"):
-            yield result
+            results.append(result)
+        return self._collect_tool_text(results) or "完成"
 
     @llm_tool(name="kards_deck_list")
     async def tool_deck_list(self, event: AstrMessageEvent):
         """以文字列出当前用户的手动卡组。"""
+        results = []
         async for result in self._manual_list(event):
-            yield result
+            results.append(result)
+        return self._collect_tool_text(results) or "完成"
 
     @llm_tool(name="kards_deck_show")
     async def tool_deck_show(self, event: AstrMessageEvent):
         """生成当前用户手动卡组的卡图。"""
+        results = []
         async for result in self._manual_show(event):
-            yield result
+            results.append(result)
+        return self._collect_tool_text(results) or "完成"
 
     @llm_tool(name="kards_deck_clear")
     async def tool_deck_clear(self, event: AstrMessageEvent):
         """清空当前用户的手动卡组。"""
+        results = []
         async for result in self._manual_clear(event):
-            yield result
+            results.append(result)
+        return self._collect_tool_text(results) or "完成"
 
     @llm_tool(name="kards_main_faction")
     async def tool_main_faction(self, event: AstrMessageEvent, faction: str):
@@ -2664,8 +3659,10 @@ class BiliKards(Star):
         Args:
             faction(string): 国家名称，如“德国”。
         """
+        results = []
         async for result in self._manual_set_faction(event, faction, ally=False):
-            yield result
+            results.append(result)
+        return self._collect_tool_text(results) or "完成"
 
     @llm_tool(name="kards_ally_faction")
     async def tool_ally_faction(self, event: AstrMessageEvent, faction: str):
@@ -2674,26 +3671,50 @@ class BiliKards(Star):
         Args:
             faction(string): 国家名称，如“苏联”。
         """
+        results = []
         async for result in self._manual_set_faction(event, faction, ally=True):
-            yield result
+            results.append(result)
+        return self._collect_tool_text(results) or "完成"
 
     @llm_tool(name="kards_confirm")
     async def tool_confirm(self, event: AstrMessageEvent):
         """同意并写入上次识别后待确认的卡牌到正式卡表。"""
+        results = []
         async for result in self._confirm_draft(event):
-            yield result
+            results.append(result)
+        return self._collect_tool_text(results) or "完成"
 
     @llm_tool(name="kards_cancel")
     async def tool_cancel(self, event: AstrMessageEvent):
         """取消上次识别后待确认的卡牌草稿。"""
+        results = []
         async for result in self._cancel_draft(event):
-            yield result
+            results.append(result)
+        return self._collect_tool_text(results) or "完成"
+
+    @llm_tool(name="question")
+    async def tool_question(self, event: AstrMessageEvent, question: str, options: str = ""):
+        """向用户提问并等待回答。做卡/做卡组遇到不确定的细节时用。
+
+        Args:
+            question(string): 要问用户的问题，具体明确。
+            options(string): 可选的候选项，如 "A 蓝天 / B 薄雾 / C 狂风"，无选项留空。
+        """
+        text = question.strip()
+        opts = (options or "").strip()
+        if opts:
+            text = f"{text}\n（候选项：{opts}）"
+        text = f"[提问] {text}\n回复后我会继续处理"
+        yield "问题已发给用户，等待回复中。用户回复后会作为新消息到达，届时直接根据回答继续，无需重复提问。"
+        yield event.plain_result(text)
 
     @llm_tool(name="kards_review")
     async def tool_review(self, event: AstrMessageEvent):
         """管理员查看待审核的卡牌操作请求。"""
+        results = []
         async for result in self._manual_review_list(event):
-            yield result
+            results.append(result)
+        return self._collect_tool_text(results) or "完成"
 
     @llm_tool(name="kards_approve")
     async def tool_approve(self, event: AstrMessageEvent, review_id: str):
@@ -2702,8 +3723,10 @@ class BiliKards(Star):
         Args:
             review_id(string): 审核编号，如 RV-a1b2c3。
         """
+        results = []
         async for result in self._manual_review_approve(event, review_id):
-            yield result
+            results.append(result)
+        return self._collect_tool_text(results) or "完成"
 
     @llm_tool(name="kards_reject")
     async def tool_reject(self, event: AstrMessageEvent, review_id: str):
@@ -2712,10 +3735,269 @@ class BiliKards(Star):
         Args:
             review_id(string): 审核编号，如 RV-a1b2c3。
         """
+        results = []
         async for result in self._manual_review_reject(event, review_id):
-            yield result
+            results.append(result)
+        return self._collect_tool_text(results) or "完成"
+
+    @llm_tool(name="kards_bug_report")
+    async def tool_bug_report(self, event: AstrMessageEvent, desc: str):
+        """提交一条 KARDS 助手的 BUG 或功能反馈。
+
+        Args:
+            desc(string): 反馈内容描述。
+        """
+        results = []
+        async for result in self._bug_report(event, desc):
+            results.append(result)
+        return self._collect_tool_text(results) or "完成"
+
+    @llm_tool(name="kards_bug_list")
+    async def tool_bug_list(self, event: AstrMessageEvent, status: str = ""):
+        """管理员查看 BUG 反馈列表。
+
+        Args:
+            status(string): 可选，按状态筛选：open 或 closed，留空看全部。
+        """
+        results = []
+        async for result in self._bug_list(event, status):
+            results.append(result)
+        return self._collect_tool_text(results) or "完成"
+
+    @llm_tool(name="kards_bug_detail")
+    async def tool_bug_detail(self, event: AstrMessageEvent, report_id: str):
+        """管理员查看某条 BUG 反馈的详情。
+
+        Args:
+            report_id(string): 反馈编号，如 FB-0001。
+        """
+        results = []
+        async for result in self._bug_detail(event, report_id):
+            results.append(result)
+        return self._collect_tool_text(results) or "完成"
+
+    @llm_tool(name="kards_bug_close")
+    async def tool_bug_close(self, event: AstrMessageEvent, report_id: str):
+        """管理员关闭一条 BUG 反馈（标记为已处理）。
+
+        Args:
+            report_id(string): 反馈编号，如 FB-0001。
+        """
+        results = []
+        async for result in self._bug_close(event, report_id):
+            results.append(result)
+        return self._collect_tool_text(results) or "完成"
+
+    @llm_tool(name="kards_bug_delete")
+    async def tool_bug_delete(self, event: AstrMessageEvent, report_id: str):
+        """管理员删除一条 BUG 反馈记录。
+
+        Args:
+            report_id(string): 反馈编号，如 FB-0001。
+        """
+        results = []
+        async for result in self._bug_delete(event, report_id):
+            results.append(result)
+        return self._collect_tool_text(results) or "完成"
+
+    @llm_tool(name="kards_bug_undo")
+    async def tool_bug_undo(self, event: AstrMessageEvent):
+        """撤销自己最近提交且未关闭的 BUG 反馈（30 分钟内有效）。"""
+        results = []
+        async for result in self._bug_undo(event):
+            results.append(result)
+        return self._collect_tool_text(results) or "完成"
+
+
+    @llm_tool(name="kards_kb_search")
+    async def tool_kb_search(self, event: AstrMessageEvent, query: str, k: int = 5, min_similarity: float = 0.0, max_similarity: float = 1.0, kb_name: str = "KARD知识"):
+        """搜索知识库内容。
+
+        Args:
+            kb_name(string): 知识库名称，如"KARD知识"
+            query(string): 搜索关键词
+            k(int): 返回结果数量，默认5
+            min_similarity(float): 最低相似度，0.0-1.0，默认0.0
+            max_similarity(float): 最高相似度，0.0-1.0，默认1.0
+        """
+        from pathlib import Path
+        import sqlite3
+        import re
+
+        kb_dir = Path(r"C:\Users\Administrator\Documents\默认项目\data\knowledge_base")
+        kb_db = kb_dir / "kb.db"
+
+        conn = sqlite3.connect(str(kb_db))
+        cur = conn.cursor()
+        cur.execute("SELECT kb_id FROM knowledge_bases WHERE kb_name = ?", (kb_name,))
+        row = cur.fetchone()
+        if not row:
+            conn.close()
+            return f"未找到知识库：{kb_name}"
+
+        kb_id = row[0]
+        doc_db = kb_dir / kb_id / "doc.db"
+        conn.close()
+
+        if not doc_db.exists():
+            return f"知识库 {kb_name} 的文档数据库不存在"
+
+        conn = sqlite3.connect(str(doc_db))
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT doc_id, text FROM documents WHERE text LIKE ?",
+            (f"%{query}%",)
+        )
+        results = cur.fetchall()
+        conn.close()
+
+        if not results:
+            return f"在知识库 {kb_name} 中未找到与 '{query}' 相关的内容"
+
+        # 计算相似度
+        def calc_similarity(text, query):
+            text_lower = text.lower()
+            query_lower = query.lower()
+            if query_lower in text_lower:
+                return 1.0
+            text_words = set(re.findall(r'\w+', text_lower))
+            query_words = set(re.findall(r'\w+', query_lower))
+            if not query_words:
+                return 0.0
+            overlap = len(text_words & query_words)
+            return overlap / len(query_words)
+
+        texts = []
+        for doc_id, text in results:
+            similarity = calc_similarity(text, query)
+            if min_similarity <= similarity <= max_similarity:
+                preview = text[:150].replace("\n", " ")
+                texts.append(f"ID: {doc_id}\n相似度: {similarity:.2f}\n{preview}...")
+
+        if not texts:
+            return f"在知识库 {kb_name} 中未找到与 '{query}' 匹配且相似度在 {min_similarity}-{max_similarity} 范围内的内容"
+
+        return "\n\n".join(texts[:k])
+
+    @llm_tool(name="kards_kb_similar")
+    async def tool_kb_similar(self, event: AstrMessageEvent, card: str, k: int = 10, min_similarity: float = 0.3, max_similarity: float = 1.0):
+        """联想搜索：由一张卡找到效果相似但名字不同的卡。输入卡名，自动取其效果原文，与全库所有卡的效果算 2-gram 余弦相似度，按分数排序返回最相似的卡。
+
+        Args:
+            card(string): 卡牌名称，如"马恩河磐石师"或"磐石师"
+            k(int): 返回结果数量，默认10
+            min_similarity(float): 最低相似度过滤，0.0-1.0，默认0.3
+            max_similarity(float): 最高相似度过滤，0.0-1.0，默认1.0
+        """
+        from pathlib import Path
+        import sqlite3
+        import re
+        from collections import Counter
+
+        kb_dir = Path(r"C:\Users\Administrator\Documents\默认项目\data\knowledge_base")
+        kb_db = kb_dir / "kb.db"
+
+        conn = sqlite3.connect(str(kb_db))
+        cur = conn.cursor()
+        cur.execute("SELECT kb_id FROM knowledge_bases WHERE kb_name = 'KARD知识'")
+        row = cur.fetchone()
+        if not row:
+            conn.close()
+            return "未找到知识库：KARD知识"
+        kb_id = row[0]
+        conn.close()
+
+        doc_db = kb_dir / kb_id / "doc.db"
+        if not doc_db.exists():
+            return "知识库文档数据库不存在"
+
+        conn = sqlite3.connect(str(doc_db))
+        cur = conn.cursor()
+        cur.execute("SELECT doc_id, text FROM documents")
+        all_docs = cur.fetchall()
+        conn.close()
+
+        def _field(text, key):
+            m = re.search(key + r":\s*(.+)", text)
+            return m.group(1).strip() if m else ""
+
+        src = None
+        for doc_id, text in all_docs:
+            name = _field(text, "名称")
+            if card == name or card in name or name in card:
+                src = (doc_id, text)
+                break
+        if not src:
+            return f"卡表中未找到卡片：{card}"
+
+        src_doc_id, src_text = src
+        query_desc = _field(src_text, "描述")
+        if not query_desc:
+            return f"卡片 {card} 没有效果描述，无法联想"
+
+        def ngrams(s, n=2):
+            s = re.sub(r"[，。、；：？！\s]", "", s)
+            return Counter(s[i:i+n] for i in range(len(s)-n+1))
+
+        def cosine(a, b, n=2):
+            ca, cb = ngrams(a, n), ngrams(b, n)
+            if not ca or not cb:
+                return 0.0
+            dot = sum(ca[g] * cb[g] for g in ca.keys() & cb.keys())
+            na = sum(v*v for v in ca.values()) ** 0.5
+            nb = sum(v*v for v in cb.values()) ** 0.5
+            return dot / (na * nb) if na and nb else 0.0
+
+        scored = []
+        for doc_id, text in all_docs:
+            if doc_id == src_doc_id:
+                continue
+            desc = _field(text, "描述")
+            if not desc:
+                continue
+            s = cosine(query_desc, desc)
+            if min_similarity <= s <= max_similarity:
+                scored.append((s, _field(text, "名称"), desc))
+
+        scored.sort(reverse=True)
+        if not scored:
+            return f"没有找到与 {card} 效果相似度在 {min_similarity}-{max_similarity} 之间的卡"
+
+        out = [f"与「{_field(src_text, '名称')}」效果最相似的卡（效果：{query_desc[:60]}…）："]
+        for s, name, desc in scored[:k]:
+            out.append(f"{s:.3f} {name}｜{desc[:70]}")
+        return "\n".join(out)
+
+    @llm_tool(name="kards_kb_add")
+    async def tool_kb_add(self, event: AstrMessageEvent, kb_name: str, doc_url: str):
+        """添加知识库文档（需要审核或管理员权限）。
+
+        Args:
+            kb_name(string): 知识库名称
+            doc_url(string): 文档URL或路径
+        """
+        results = []
+        async for result in self._kb_add(event, f"{kb_name} {doc_url}"):
+            results.append(result)
+        return self._collect_tool_text(results) or "完成"
 
     async def terminate(self):
+        sweeper = getattr(self, "_cache_sweeper", None)
+        if sweeper is not None and not sweeper.done():
+            sweeper.cancel()
+            try:
+                await asyncio.wait_for(sweeper, timeout=3.0)
+            except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
+                pass
+        # 浏览器页面/HTTP 会话可能属于已终止的其他插件（如全量重载时
+        # playwright_tools 先被卸载），对这些资源 close() 会永远挂住，
+        # 导致整次 reload 卡死。因此每个关闭操作都加超时兜底。
+        async def _safe(coro, name: str):
+            try:
+                await asyncio.wait_for(asyncio.shield(coro), timeout=5.0)
+            except Exception as exc:
+                logger.warning("Terminate %s failed (ignored): %s", name, exc)
+
         if self.sess and not self.sess.closed:
-            await self.sess.close()
-        await self.dyn.close()
+            await _safe(self.sess.close(), "aiohttp session")
+        await _safe(self.dyn.close(), "dynamic client")
