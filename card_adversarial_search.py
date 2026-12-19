@@ -25,7 +25,7 @@ from PIL import Image
 
 # 四档网格，覆盖从极粗到较细的马赛克
 GRIDS = [(6, 9), (8, 11), (12, 17), (16, 22)]
-CACHE_VERSION = 4
+CACHE_VERSION = 5
 
 
 def _norm(a: np.ndarray) -> np.ndarray:
@@ -34,10 +34,11 @@ def _norm(a: np.ndarray) -> np.ndarray:
 
 
 def _variants(img: Image.Image) -> list:
-    """整图 + 中心两档 + 四角 1/4 + 插画区，共 12 个裁剪变体
+    """整图 + 中心两档 + 四角 1/4 + 插画区滑动窗口，共 19 个裁剪变体
 
-    插画区变体：马赛克常从卡面插画截取，边界固定为
-    x ∈ [0.025W, 0.975W], y ∈ [0, 0.64H]（按标准卡面 400×562 标定）
+    插画区滑动窗口：马赛克常从卡面插画截取，但边界因卡而异，
+    用高度 3 档 × y 起点 4 档扫描，宽度固定 0.95W（左右各缩 2.5%）
+    （按标准卡面 400×562 标定）
     """
     w, h = img.size
     out = [img]
@@ -51,15 +52,15 @@ def _variants(img: Image.Image) -> list:
         img.crop((0, hh, hw, h)),
         img.crop((hw, hh, w, h)),
     ]
-    # 插画区：上边贴顶，左右各缩 2.5%，高取 64%
-    # 插画上边缘在卡面上的实际位置因卡而异，多取几档起点一起参与检索
+    # 插画区滑动窗口：高度 5 档 × y 起点 5 档（步长 4%）
     ax0, ax1 = int(w * 0.025), int(w * 0.975)
-    for y0, y1 in ((0.0, 0.64), (0.14, 0.63), (0.10, 0.62)):
-        ay0, ay1 = int(h * y0), int(h * y1)
-        if ay1 - ay0 < 20:
-            continue
-        art = img.crop((ax0, ay0, ax1, ay1))
-        out.append(art)
+    for hfrac in (0.42, 0.46, 0.50, 0.54, 0.60):
+        ch = int(h * hfrac)
+        for y0 in (0.00, 0.04, 0.08, 0.12, 0.16, 0.20):
+            y = int(h * y0)
+            if y + ch >= h:
+                continue
+            out.append(img.crop((ax0, y, ax1, y + ch)))
     return out
 
 
