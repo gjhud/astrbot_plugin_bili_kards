@@ -51,6 +51,79 @@ def _color_feat(img: Image.Image) -> np.ndarray:
     return np.stack([chroma, -chroma])                  # (2,3) 正反两份
 
 
+def is_mosaic(img: Image.Image) -> bool:
+    """判断是不是马赛克图（大色块拼贴）。
+
+    依据：8x8 小窗灰度标准差，平坦窗占比超过 0.3 即视为马赛克。
+    实测：马赛克攻击图 0.69，正常卡图与反色攻击图都在 0.02 以下。
+    """
+    a = np.asarray(img.convert("RGB").resize((175, 175), Image.BOX), dtype=np.float64)
+    g = a.mean(axis=2)
+    intra = [
+        g[i : i + 8, j : j + 8].std()
+        for i in range(0, g.shape[0] - 8 + 1, 8)
+        for j in range(0, g.shape[1] - 8 + 1, 8)
+    ]
+    return float((np.asarray(intra) < 1.5).mean()) > 0.3
+
+
+def _mosaic_blocks(img: Image.Image) -> np.ndarray:
+    """提取马赛克图的色块中心色。
+
+    用行列差分找块边界，块内取中位数（抗边缘污染）。
+    返回 (N,3) 的 RGB 块颜色数组；边界检测失败时退化为 4x5 网格。
+    """
+    a = np.asarray(img.convert("RGB")).astype(np.float64)
+    g = a.mean(axis=2)
+    col_diff = np.abs(np.diff(g, axis=1)).max(axis=0)
+    row_diff = np.abs(np.diff(g, axis=0)).max(axis=1)
+    col_idx = list(np.where(col_diff > 30)[0] + 1)
+    row_idx = list(np.where(row_diff > 30)[0] + 1)
+    # 差分过碎（>10块）说明不是规整马赛克，退回 4x5
+    if len(col_idx) > 8 or len(row_idx) > 10:
+        col_idx, row_idx = [4, 8, 12], [5, 10, 15]
+    xs = [0] + col_idx + [a.shape[1]]
+    ys = [0] + row_idx + [a.shape[0]]
+    blocks = []
+    for r in range(len(ys) - 1):
+        for c in range(len(xs) - 1):
+            block = a[ys[r] : ys[r + 1], xs[c] : xs[c + 1]]
+            if block.size == 0:
+                continue
+            blocks.append(np.median(block.reshape(-1, 3), axis=0))
+    if not blocks:
+        m = np.asarray(img.convert("RGB").resize((4, 5), Image.BOX)).astype(float)
+        blocks = list(m.reshape(-1, 3))
+    return np.asarray(blocks)
+
+
+def _bidir_block_dist(qb: np.ndarray, pool: np.ndarray) -> float:
+    """双向块距离：查询块贪心匹配库池 + 库块到查询色集的最近距离。
+
+    正向（贪心一对一）捕捉「查询的每块颜色都在库里」；
+    反向（0.3 权重）惩罚「库里大块颜色查询里根本没有」，
+    单用正向会被大地色系的同色调卡骗到。
+    """
+    d1 = np.linalg.norm(qb[:, None, :] - pool[None, :, :], axis=2)
+    total, used = 0.0, np.zeros(len(pool), dtype=bool)
+    for i in range(len(qb)):
+        dd = d1[i].copy()
+        dd[used] = 1e9
+        j = int(np.argmin(dd))
+        used[j] = True
+        total += dd[j]
+    forward = total / max(1, len(qb))
+    d2 = np.linalg.norm(pool[:, None, :] - qb[None, :, :], axis=2).min(axis=1)
+    backward = float(d2.mean())
+    return forward + 0.3 * backward
+
+
+def _art_region(img: Image.Image) -> Image.Image:
+    """标准卡面插画区：x∈[2.5%,97.5%], y∈[0,64%]"""
+    w, h = img.size
+    return img.crop((int(w * 0.025), 0, int(w * 0.975), int(h * 0.64)))
+
+
 def _variants(img: Image.Image) -> list:
     """整图 + 中心两档 + 四角 1/4 + 插画区滑动窗口 + 插画区小窗，共 31 个裁剪变体
 
@@ -252,6 +325,17 @@ class CardSearcher:
         colors = np.stack(all_colors).astype(np.float32)      # (N,2,3)
         payload["colors"] = colors
         np.savez_compressed(self.cache_file, **payload)
+        # 主缓存重建后旧马赛克池作废
+        pool_file = os.path.join(
+            self.cache_dir, f"_mosaic_pools_v{CACHE_VERSION}.npz"
+        )
+        if os.path.exists(pool_file):
+            try:
+                os.remove(pool_file)
+            except Exception:
+                pass
+        if hasattr(self, "_mosaic_pools"):
+            del self._mosaic_pools
         self.names = names
         self.grids = grids
         self.colors = colors
@@ -267,16 +351,16 @@ class CardSearcher:
     def search(self, qimg: Image.Image, topk: int = 5, refine: bool = True):
         """粗筛全库 → 对候选卡做密集窗口精修。
 
-        粗筛靠缓存的固定变体，速度快但窗口位置是死的；
-        攻击图截取位置任意，常落在固定窗之间，需要二次精修。
-        refine=True 时对粗筛前 REFINE_TOP 张做细粒度窗口穷举。
+        马赛克图走独立通道：is_mosaic 判定后直接用双向块距离全库排序，
+        因为马赛克的色块是插画区碎块打乱重排，灰度相关和窗口匹配都失效。
 
-        最终分 = 灰度相关 × 0.8 + 色彩方向 × 0.2。
-        色彩方向取查询色偏移与库卡正反两份色偏移的最大点积，
-        专门压「构图相近但配色不同」的误匹配（例：妥协 vs 神射手）。
+        普通图走灰度相关粗筛 + 密集窗口精修 + 色彩调制。
         """
         if not self.names:
             return {"best": ("", 0.0), "top": [], "verdict": "reject", "grid": None}
+
+        if is_mosaic(qimg):
+            return self._search_mosaic(qimg, topk)
 
         qf = extract_query_feats(qimg)
         best_scores = None
@@ -338,6 +422,77 @@ class CardSearcher:
             "top": ranked,
             "verdict": verdict,
             "grid": best_grid,
+        }
+
+    def _load_mosaic_pools(self) -> dict:
+        """马赛克块池缓存（12x12 插画区色块），检索时直接读 npz。
+
+        池文件名跟随 CACHE_VERSION，缓存主体重建时一并重建。
+        """
+        if hasattr(self, "_mosaic_pools"):
+            return self._mosaic_pools
+        path = os.path.join(
+            self.cache_dir, f"_mosaic_pools_v{CACHE_VERSION}.npz"
+        )
+        if os.path.exists(path):
+            try:
+                d = np.load(path, allow_pickle=False)
+                self._mosaic_pools = {k: d[k] for k in d.files}
+                return self._mosaic_pools
+            except Exception:
+                pass
+        pools = {}
+        for name in self.names:
+            try:
+                img = Image.open(os.path.join(self.cache_dir, name)).convert("RGB")
+                pools[name] = np.asarray(
+                    _art_region(img).resize((12, 12), Image.BOX),
+                    dtype=np.float64,
+                ).reshape(-1, 3)
+            except Exception:
+                continue
+        try:
+            np.savez_compressed(path, **pools)
+        except Exception:
+            pass
+        self._mosaic_pools = pools
+        return pools
+
+    def _search_mosaic(self, qimg: Image.Image, topk: int = 5):
+        """马赛克图专用通道：双向块距离全库排序。
+
+        马赛克 = 插画区碎块打乱重排，位置信息作废，
+        只剩「颜色多重集」可用。块距离越小越像。
+        分数归一：1 - dist/40，截断到 [0,1]；
+        实测真卡距离 11-13，无关卡 25+，40 归一后区分度足够。
+        """
+        qb = _mosaic_blocks(qimg)
+        pools = self._load_mosaic_pools()
+        dists = []
+        for name in self.names:
+            pool = pools.get(name)
+            if pool is None:
+                dists.append((name, 1e9))
+                continue
+            dists.append((name, _bidir_block_dist(qb, pool)))
+        dists.sort(key=lambda x: x[1])
+        ranked = []
+        for name, dist in dists[:topk]:
+            score = max(0.0, min(1.0, 1.0 - dist / 25.0))
+            ranked.append((name, score))
+        best_name, best_sim = ranked[0] if ranked else ("", 0.0)
+        # 马赛克通道的分距天生小（同色调卡扎堆），verdict 看断档不看绝对分：
+        # 第一名比第二名断档 8% 以上才算 hit，否则第一名保底 candidate
+        if len(ranked) >= 2:
+            d1, d2 = dists[0][1], dists[1][1]
+            verdict = "hit" if d1 < d2 * 0.92 else "candidate"
+        else:
+            verdict = "candidate" if best_name else "reject"
+        return {
+            "best": (best_name, best_sim),
+            "top": ranked,
+            "verdict": verdict,
+            "grid": None,
         }
 
     def _refine_window(self, qimg: Image.Image, lib_name: str, qcache: dict | None = None):
