@@ -380,10 +380,19 @@ class CardSearcher:
 
         # 色彩方向分：查询正反色偏移 × 库卡正反色偏移，取最大
         # 注意统一 float64，float32 混算会在 einsum 路径下全零
-        qc = _color_feat(qimg).astype(np.float64)          # (2,3)
-        color_sim = np.max(
-            qc @ np.asarray(self.colors, dtype=np.float64).transpose(0, 2, 1), axis=(1, 2)
-        )
+        # 灰度攻击图（纯黑白）色偏移恒为零向量，色彩通道整体禁用，
+        # 否则所有卡都被无差别压 0.8 倍（Ju88 案例就是这样 0.9439→0.7551）
+        a = np.asarray(qimg.convert("RGB").resize((64, 64), Image.BOX), dtype=np.float64)
+        mx = a.max(axis=2)
+        mn = a.min(axis=2)
+        sat = np.where(mx > 0, (mx - mn) / np.maximum(mx, 1e-9), 0.0)
+        if float(sat.mean()) < 0.02:
+            color_sim = None
+        else:
+            qc = _color_feat(qimg).astype(np.float64)      # (2,3)
+            color_sim = np.max(
+                qc @ np.asarray(self.colors, dtype=np.float64).transpose(0, 2, 1), axis=(1, 2)
+            )
 
         # 粗筛候选池
         pool_n = max(topk, self.REFINE_TOP) if refine else topk
@@ -403,9 +412,13 @@ class CardSearcher:
         # 融合：灰度为主，色彩做乘法调制（0.8 + 0.2×color_sim ∈ [0.6, 1.0]）
         # 色彩同向 ≈1 不加分，反向压到 0.6 倍。
         # 这样正常卡满分仍是 1.0，只有「构图相近但配色不符」的会被压。
-        fused = np.array(
-            [v * (0.8 + 0.2 * float(color_sim[i])) for i, v in pool]
-        )
+        # 纯黑白图 color_sim=None，跳过调制，纯灰度分。
+        if color_sim is None:
+            fused = np.array([v for i, v in pool])
+        else:
+            fused = np.array(
+                [v * (0.8 + 0.2 * float(color_sim[i])) for i, v in pool]
+            )
         order = np.argsort(-fused)
         ranked = [
             (self.names[int(pool[i][0])], float(fused[i])) for i in order[:topk]
