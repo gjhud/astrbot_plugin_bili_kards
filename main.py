@@ -43,6 +43,16 @@ ART_RECENT_TTL = 180.0
 # key 同 _art_recent_images，value 为到期时间戳。等待期内该用户发图即自动识别
 _art_awaiting_image: dict[str, float] = {}
 ART_AWAIT_TTL = 60.0
+# kardsamiya 出题自动应答的暂存答案：
+# key 同 _art_recent_images，value 为 (卡名, 相似度, 判定, 时间戳)
+# 机器人自动认了但绝不抢答，等人主动求助时再从 _run_challenge_answer 之外揭示
+_challenge_answers: dict[str, tuple[str, float, str, float]] = {}
+CHALLENGE_TTL = 600.0
+# kardsamiya 出题模板：@机器人 + 固定话术。命中即自动识图但不抢答
+CHALLENGE_TRIGGER_RE = re.compile(
+    r"来自CIA的特工朋友们搞到了一些加密情报.*请回复本消息或@并回答卡牌名称",
+    re.DOTALL,
+)
 # Persist the "command then image" state so a plugin reload cannot silently
 # swallow the card images the user sends afterwards.
 PENDING_IMPORT_FILE = data_paths.PENDING_IMPORT_FILE
@@ -2548,6 +2558,9 @@ class BiliKards(Star):
         # 命令形式由 kards art / #art 自己处理
         if re.search(r"(^|\s)(kards|#?art)\b", text, re.IGNORECASE):
             return
+        # kardsamiya 出题消息由 challenge_auto_answer 接手，避免双响应
+        if CHALLENGE_TRIGGER_RE.search(text):
+            return
         keywords = MANUAL_ART_SEARCH_ALIASES | {"art"}
         if not any(k in text.lower() for k in keywords):
             return
@@ -2558,6 +2571,134 @@ class BiliKards(Star):
             return
         async for result in self._manual_art_search(event, text):
             yield result
+
+    @filter.event_message_type(
+        filter.EventMessageType.PRIVATE_MESSAGE | filter.EventMessageType.GROUP_MESSAGE
+    )
+    async def challenge_auto_answer(self, event: AstrMessageEvent, *args, **kwargs):
+        """kardsamiya 猜卡出题：图片 + 固定话术时自动检索，但不抢答。
+
+        自动触发格式严格为：
+          [图片]@name 来自CIA的特工朋友们搞到了一些加密情报，但是这玩意儿加密的有点…你自己看罢
+          请回复本消息或@并回答卡牌名称
+        只需有图且话术模板命中即自动接题（@name 在模板里是占位，不作为条件）。
+        """
+        images = [item for item in event.get_messages() if isinstance(item, Image)]
+        if not images:
+            return
+        text = (event.get_message_str() or "").strip()
+        # 严格模板匹配，别碰普通聊天
+        if not CHALLENGE_TRIGGER_RE.search(text):
+            return
+        if _diy_mode_key(event) in _diy_mode:
+            return
+        async for result in self._run_challenge_answer(event, images):
+            yield result
+
+    @staticmethod
+    def _is_at_me(event: AstrMessageEvent) -> bool:
+        """判断本条消息里有没有 @ 到自己。"""
+        try:
+            from astrbot.api.message_components import At
+
+            self_id = str(event.get_self_id() or "")
+            for seg in event.get_messages():
+                if isinstance(seg, At):
+                    target = str(getattr(seg, "qq", "") or "")
+                    if target == "all" or (self_id and target == self_id):
+                        return True
+        except Exception:
+            pass
+        return False
+
+    async def _run_challenge_answer(self, event: AstrMessageEvent, images):
+        """出题应答流程：自动识图但不抢答，给个含蓄的反应等人求助。
+
+        直接报答案会成为公敌，所以只给模糊反馈：
+        - 拿不准：装作被难住，混在人群里
+        - 拿得准：暗示认得，等人求助再私发答案
+        """
+        searcher = self._get_art_searcher()
+        if searcher is None:
+            return
+        local_path = ""
+        try:
+            local_path = await images[0].convert_to_file_path()
+        except Exception as exc:
+            logger.warning("出题卡图下载失败: %s", exc)
+            return
+        try:
+            from PIL import Image as PILImage
+
+            with PILImage.open(local_path) as pil_img:
+                pil_img.load()
+                query = pil_img.convert("RGB").copy()
+        except Exception as exc:
+            logger.warning("出题卡图解析失败: %s", exc)
+            return
+
+        try:
+            result = await asyncio.to_thread(searcher.search, query)
+        except Exception as exc:
+            logger.warning("出题检索异常: %s", exc)
+            return
+
+        verdict = result.get("verdict")
+        best_name, best_sim = result.get("best", ("", 0.0))
+        # 记住本题，等人求助时再揭晓。
+        # 按 session 存：出题者发图，求助的是群里别人，sender 不一样
+        key = str(event.get_session_id() or "")
+        _challenge_answers[key] = (best_name, best_sim, verdict, time.time())
+        # 只保留最近 10 分钟
+        now = time.time()
+        for k, (_, _, _, ts) in list(_challenge_answers.items()):
+            if now - ts > CHALLENGE_TTL:
+                _challenge_answers.pop(k, None)
+
+        if verdict == "hit" and best_name:
+            # 装作若有所思，不揭晓
+            yield event.plain_result(
+                "这图有点眼熟，让我想想……先不剧透，猜到的朋友加油"
+            )
+        elif verdict == "candidate" and best_name:
+            yield event.plain_result(
+                "有点印象但不敢确定，容我再看看"
+            )
+        else:
+            yield event.plain_result(
+                "这张真把我难住了，认不出。人类朋友们还得多多指教"
+            )
+
+    @filter.event_message_type(
+        filter.EventMessageType.PRIVATE_MESSAGE | filter.EventMessageType.GROUP_MESSAGE
+    )
+    async def challenge_reveal(self, event: AstrMessageEvent, *args, **kwargs):
+        """被 @ 我才揭晓答案。
+
+        自动出题时不抢答，等人真的把答案要来。条件严格到三重：
+        1 必须 @ 到我（别人 @ 别的 bot 不管）
+        2 本条消息不带图（带图的是出题消息本身，走 challenge_auto_answer）
+        3 最近 10 分钟内这个 session 出过题，且答案还没给过
+        """
+        images = [item for item in event.get_messages() if isinstance(item, Image)]
+        if images:
+            return
+        if not self._is_at_me(event):
+            return
+        item = _challenge_answers.get(str(event.get_session_id() or ""))
+        if not item:
+            return
+        best_name, best_sim, verdict, ts = item
+        if not best_name or time.time() - ts > CHALLENGE_TTL:
+            return
+        import_id = _art_name_to_id(best_name)
+        info = deck_code.CARDS.get(import_id) if import_id else None
+        title = info[1] if info and len(info) > 1 else import_id or "未知"
+        _challenge_answers.pop(str(event.get_session_id() or ""), None)
+        yield event.plain_result(
+            f"既然都开口了：{title}\n"
+            f"相似度 {best_sim * 100:.1f}%，{verdict}。下次自己来哦"
+        )
 
     @filter.event_message_type(
         filter.EventMessageType.PRIVATE_MESSAGE | filter.EventMessageType.GROUP_MESSAGE
